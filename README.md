@@ -4,8 +4,10 @@ Personal build of [Dolphin](https://github.com/dolphin-emu/dolphin) 2609b with a
 controller-driven menu for swapping Skylanders on the emulated Portal of Power.
 
 - `skylanders-quick-menu.patch` — the source changes (applied on top of tag `2609b`).
-- `.github/workflows/build.yml` — builds Windows x64 on every push to `main` and publishes a
-  Release with `Dolphin-2609b-SkylandersMenu.zip`.
+- `.github/workflows/build.yml` — on every push to `main`, builds Windows x64
+  (`Dolphin-2609b-SkylandersMenu.zip`) and a Steam Deck / Linux Flatpak
+  (`Dolphin-2609b-SkylandersMenu-SteamDeck.flatpak`, app ID `io.github.snootyboot.DolphinSkylanders`,
+  manifest in `flatpak/`) and publishes both in a Release.
 
 ## Controls (DualSense, player 1 / `SDL/0`)
 

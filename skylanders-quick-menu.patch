@@ -1110,7 +1110,7 @@ index 7724989..07d137c 100644
 +  std::string m_quick_menu_game_id;
  };
 diff --git a/Source/Core/VideoCommon/CMakeLists.txt b/Source/Core/VideoCommon/CMakeLists.txt
-index 69a0968..615592b 100644
+index 69a0968..f4a636a 100644
 --- a/Source/Core/VideoCommon/CMakeLists.txt
 +++ b/Source/Core/VideoCommon/CMakeLists.txt
 @@ -126,6 +126,8 @@ add_library(videocommon
@@ -1122,6 +1122,15 @@ index 69a0968..615592b 100644
    OpcodeDecoding.cpp
    OpcodeDecoding.h
    PerfQueryBase.cpp
+@@ -293,3 +295,8 @@ if(MSVC)
+   # Add precompiled header
+   target_link_libraries(videocommon PRIVATE use_pch)
+ endif()
++
++if(ENABLE_SDL AND NOT WIN32)
++  # Skylanders menu sounds on Linux go through SDL's audio.
++  target_link_libraries(videocommon PRIVATE SDL3::SDL3)
++endif()
 diff --git a/Source/Core/VideoCommon/OnScreenUI.cpp b/Source/Core/VideoCommon/OnScreenUI.cpp
 index 209e96c..3e0cf09 100644
 --- a/Source/Core/VideoCommon/OnScreenUI.cpp
@@ -1152,10 +1161,10 @@ index 209e96c..3e0cf09 100644
    // Check for font changes
 diff --git a/Source/Core/VideoCommon/SkylanderQuickMenu.cpp b/Source/Core/VideoCommon/SkylanderQuickMenu.cpp
 new file mode 100644
-index 0000000..06be119
+index 0000000..24cdce1
 --- /dev/null
 +++ b/Source/Core/VideoCommon/SkylanderQuickMenu.cpp
-@@ -0,0 +1,2305 @@
+@@ -0,0 +1,2338 @@
 +// Copyright 2026 Dolphin Emulator Project
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
@@ -1192,6 +1201,8 @@ index 0000000..06be119
 +#include <Windows.h>
 +#include <mmsystem.h>
 +#pragma comment(lib, "winmm.lib")
++#elif defined(HAVE_SDL3)
++#include <SDL3/SDL.h>
 +#endif
 +
 +namespace VideoCommon
@@ -2256,7 +2267,7 @@ index 0000000..06be119
 +  return s;
 +}
 +
-+std::vector<u8> ToWav(const Samples& s, float volume)
++[[maybe_unused]] std::vector<u8> ToWav(const Samples& s, float volume)
 +{
 +  const u32 data_bytes = static_cast<u32>(s.size() * 2);
 +  std::vector<u8> wav(44 + data_bytes);
@@ -2285,13 +2296,18 @@ index 0000000..06be119
 +
 +void PlaySoundEffect(Sound sound)
 +{
-+#ifdef _WIN32
++#if defined(_WIN32) || defined(HAVE_SDL3)
 +  struct Bank
 +  {
 +    std::mutex mutex;
 +    std::array<Synth::Samples, static_cast<size_t>(Sound::Count)> samples;
++#ifdef _WIN32
 +    std::array<std::vector<u8>, static_cast<size_t>(Sound::Count)> wavs;
 +    std::array<int, static_cast<size_t>(Sound::Count)> wav_volume{};
++#else
++    SDL_AudioStream* stream = nullptr;
++    bool tried_open = false;
++#endif
 +  };
 +  static Bank bank;
 +
@@ -2305,6 +2321,8 @@ index 0000000..06be119
 +  std::lock_guard lk(bank.mutex);
 +  if (bank.samples[i].empty())
 +    bank.samples[i] = Synth::Render(sound);
++
++#ifdef _WIN32
 +  if (bank.wavs[i].empty() || bank.wav_volume[i] != volume)
 +  {
 +    // The buffer may be the one playing right now: stop before replacing it.
@@ -2314,6 +2332,30 @@ index 0000000..06be119
 +  }
 +  PlaySoundW(reinterpret_cast<LPCWSTR>(bank.wavs[i].data()), nullptr,
 +             SND_MEMORY | SND_ASYNC | SND_NODEFAULT);
++#else
++  // Linux (Steam Deck): play through SDL's audio, which Dolphin already ships for controllers.
++  if (!bank.tried_open)
++  {
++    bank.tried_open = true;
++    if (SDL_InitSubSystem(SDL_INIT_AUDIO))
++    {
++      const SDL_AudioSpec spec{SDL_AUDIO_F32, 1, Synth::RATE};
++      bank.stream =
++          SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, nullptr, nullptr);
++      if (bank.stream)
++        SDL_ResumeAudioStreamDevice(bank.stream);
++    }
++  }
++  if (!bank.stream)
++    return;
++  std::vector<float> scaled(bank.samples[i]);
++  const float gain = static_cast<float>(volume) / 100.0f;
++  for (float& v : scaled)
++    v = std::clamp(v * gain, -1.0f, 1.0f);
++  // Like PlaySound on Windows: a new effect cuts off the previous one.
++  SDL_ClearAudioStream(bank.stream);
++  SDL_PutAudioStreamData(bank.stream, scaled.data(), static_cast<int>(scaled.size() * sizeof(float)));
++#endif
 +#else
 +  static_cast<void>(sound);
 +#endif

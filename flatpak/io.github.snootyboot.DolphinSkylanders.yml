@@ -1,0 +1,66 @@
+# Steam Deck / Linux build of Dolphin 2609b + Skylanders menu.
+# Based on Dolphin's own Flatpak/org.DolphinEmu.dolphin-emu.yml, with its own app ID so it installs
+# next to (not over) the regular Dolphin Flatpak. The workflow copies this file into dolphin/Flatpak/.
+app-id: io.github.snootyboot.DolphinSkylanders
+runtime: org.kde.Platform
+runtime-version: '6.11'
+sdk: org.kde.Sdk
+command: dolphin-emu-wrapper
+rename-desktop-file: dolphin-emu.desktop
+rename-icon: dolphin-emu
+finish-args:
+  - --device=all
+  - --socket=pulseaudio
+  - --socket=x11
+  - --share=network
+  - --share=ipc
+  - --allow=bluetooth
+  # games in your home folder and on the SD card
+  - --filesystem=home
+  - --filesystem=/run/media
+  - --filesystem=xdg-run/app/com.discordapp.Discord:create
+  - --filesystem=xdg-run/discord-ipc-0
+  - --talk-name=org.freedesktop.ScreenSaver
+  - --talk-name=org.xfce.ScreenSaver
+  - --talk-name=org.mate.ScreenSaver
+  # required for Gamescope on Steam Deck
+  - --filesystem=xdg-run/gamescope-0:ro
+modules:
+  - name: libevdev
+    buildsystem: meson
+    config-opts:
+      - -Dtests=disabled
+      - -Ddocumentation=disabled
+    sources:
+      - type: archive
+        url: https://www.freedesktop.org/software/libevdev/libevdev-1.13.6.tar.xz
+        sha256: 73f215eccbd8233f414737ac06bca2687e67c44b97d2d7576091aa9718551110
+  - name: dolphin-emu
+    buildsystem: cmake-ninja
+    builddir: true
+    build-options:
+      cflags: ""
+      cflags-override: true
+      cxxflags: ""
+      cxxflags-override: true
+    config-opts:
+      - -DCMAKE_BUILD_TYPE=Release
+      - -DENABLE_ALSA=OFF
+      - -DENABLE_SDL=ON
+      - -DENABLE_EVDEV=ON
+      - -DENABLE_AUTOUPDATE=OFF
+      - -DENABLE_ANALYTICS=OFF
+      - -DENABLE_TESTS=OFF
+      - -DDISTRIBUTOR=dolphin-skylanders-menu
+      - -DUSE_SYSTEM_SDL3=OFF
+    cleanup:
+      - /share/man
+    post-install:
+      - install -Dm755 -t ${FLATPAK_DEST}/bin/ ../Flatpak/dolphin-emu-wrapper
+      - desktop-file-edit --set-key=Exec --set-value='/app/bin/dolphin-emu-wrapper'
+        --set-name='Dolphin (Skylanders Menu)' /app/share/applications/dolphin-emu.desktop
+    sources:
+      - type: dir
+        path: ..
+        skip:
+          - .git
