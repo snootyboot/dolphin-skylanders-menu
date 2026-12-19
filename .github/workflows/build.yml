@@ -36,6 +36,11 @@ jobs:
           git apply --whitespace=nowarn ../patchrepo/skylanders-quick-menu.patch
           git status --short
 
+      - name: Add menu fonts
+        shell: pwsh
+        run: |
+          Copy-Item patchrepo/fonts/* dolphin/Data/Sys/Resources/
+
       - name: Set up MSVC
         uses: ilammy/msvc-dev-cmd@v1
         with:

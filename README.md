@@ -18,9 +18,14 @@ controller-driven menu for swapping Skylanders on the emulated Portal of Power.
 | Triangle | Remove the figure from the selected slot |
 | Circle | Close |
 
-Slots 1 and 2 list characters and sidekicks: a **Recent** row first (the newest figure of each
-element plus the newest sidekick, 9 at most), then one group per element, then sidekicks.
-Slot 3 lists magic items and adventure packs (and traps, if you have Trap Team files).
+The menu is drawn in a Skylanders style (gold-framed panel, spinning portal showing the selected
+slot's figure, element-coloured cards that lift and shine when highlighted) with small synthesised
+sounds for moving, changing slot, placing, removing, opening and closing. The sounds follow
+Dolphin's volume and mute settings. After placing or removing, a pop-up confirms it over the game.
+
+Slots 1 and 2 list characters: a **Recent** row first (the newest figure of each element), then
+one group per element. Slot 3 lists magic items and adventure packs, then sidekicks (and traps, if
+you have Trap Team files).
 
 Every Spyro's Adventure figure is listed. Figures marked **NEW** have no file yet; one is created
 in your Skylanders folder (`%AppData%\Dolphin Emulator\Skylanders`) the first time you place it.
@@ -34,5 +39,7 @@ The game keeps running behind the menu but ignores controller input until it clo
 
 The buttons are rebindable under **Options → Hotkey Settings → USB Emulation Devices**.
 Requires **Tools → Emulated Skylanders Portal → Emulate Skylander Portal** to be on.
+
+Fonts: Lilita One and Nunito (SIL Open Font License, see `fonts/`), copied into `Sys\Resources`.
 
 Dolphin is licensed under GPLv2+; this patch is too.

@@ -451,7 +451,7 @@ index 93490ea..bf458ab 100644
    void ShowWiiSpeakWindow();
    void ShowLogitechMicWindow();
 diff --git a/Source/Core/DolphinQt/SkylanderPortal/SkylanderPortalWindow.cpp b/Source/Core/DolphinQt/SkylanderPortal/SkylanderPortalWindow.cpp
-index b87cc70..71a2dba 100644
+index b87cc70..b3c6da7 100644
 --- a/Source/Core/DolphinQt/SkylanderPortal/SkylanderPortalWindow.cpp
 +++ b/Source/Core/DolphinQt/SkylanderPortal/SkylanderPortalWindow.cpp
 @@ -10,7 +10,10 @@
@@ -566,7 +566,7 @@ index b87cc70..71a2dba 100644
    RefreshList();
    UpdateSlotNames();
  }
-@@ -862,6 +884,481 @@ void SkylanderPortalWindow::UpdateSlotNames()
+@@ -862,6 +884,479 @@ void SkylanderPortalWindow::UpdateSlotNames()
  
      m_edit_skylanders[i]->setText(display_string);
    }
@@ -973,6 +973,8 @@ index b87cc70..71a2dba 100644
 +  }
 +
 +  // First use of a figure we don't have a file for: create it in the collection folder.
++  bool created_new = false;
++  bool from_series1 = false;
 +  if (!QFileInfo::exists(absolute_path))
 +  {
 +    const auto pending = m_quick_menu_new_files.find(absolute_path);
@@ -1013,11 +1015,8 @@ index b87cc70..71a2dba 100644
 +      return;
 +    }
 +
-+    const std::string created_name = QFileInfo(absolute_path).completeBaseName().toStdString();
-+    OSD::AddMessage(new_file.copy_from.isEmpty() ?
-+                        fmt::format("Created {}", created_name) :
-+                        fmt::format("Created {} from your Series 1 figure", created_name),
-+                    OSD::Duration::NORMAL, OSD::Color::CYAN);
++    created_new = true;
++    from_series1 = !new_file.copy_from.isEmpty();
 +    m_quick_menu_new_files.erase(pending);
 +  }
 +
@@ -1027,9 +1026,8 @@ index b87cc70..71a2dba 100644
 +  if (m_sky_slots[slot] && m_sky_slots[slot]->path == absolute_path)
 +  {
 +    RecordQuickMenuUse(absolute_path);
-+    OSD::AddMessage(fmt::format("Slot {}: {}", slot + 1,
-+                                QFileInfo(absolute_path).completeBaseName().toStdString()),
-+                    OSD::Duration::SHORT, OSD::Color::GREEN);
++    VideoCommon::SkylanderQuickMenu::GetInstance().ShowPlacedToast(
++        slot, absolute_path.toStdString(), created_new, from_series1);
 +  }
 +}
 +
@@ -1038,13 +1036,13 @@ index b87cc70..71a2dba 100644
 +  if (!m_sky_slots[slot])
 +    return;
 +
++  const std::string removed_path = m_sky_slots[slot]->path.toStdString();
 +  m_quiet = true;
 +  ClearSlot(slot);
 +  m_quiet = false;
 +
 +  if (!m_sky_slots[slot])
-+    OSD::AddMessage(fmt::format("Slot {}: removed", slot + 1), OSD::Duration::SHORT,
-+                    OSD::Color::GREEN);
++    VideoCommon::SkylanderQuickMenu::GetInstance().ShowRemovedToast(removed_path);
  }
  
  // Helpers
@@ -1154,51 +1152,1172 @@ index 209e96c..3e0cf09 100644
    // Check for font changes
 diff --git a/Source/Core/VideoCommon/SkylanderQuickMenu.cpp b/Source/Core/VideoCommon/SkylanderQuickMenu.cpp
 new file mode 100644
-index 0000000..bef52f4
+index 0000000..06be119
 --- /dev/null
 +++ b/Source/Core/VideoCommon/SkylanderQuickMenu.cpp
-@@ -0,0 +1,656 @@
+@@ -0,0 +1,2305 @@
 +// Copyright 2026 Dolphin Emulator Project
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
 +#include "VideoCommon/SkylanderQuickMenu.h"
 +
 +#include <algorithm>
++#include <array>
++#include <cctype>
 +#include <cfloat>
++#include <chrono>
++#include <cmath>
++#include <cstdlib>
++#include <cstring>
 +#include <span>
++#include <string_view>
 +#include <utility>
 +
 +#include <fmt/format.h>
++
++#define IMGUI_DEFINE_MATH_OPERATORS
 +#include <imgui.h>
 +
 +#include "Common/Buffer.h"
++#include "Common/CommonPaths.h"
++#include "Common/Config/Config.h"
 +#include "Common/FileUtil.h"
 +#include "Common/Image.h"
++#include "Core/Config/MainSettings.h"
 +#include "VideoCommon/AbstractGfx.h"
 +#include "VideoCommon/AbstractTexture.h"
 +#include "VideoCommon/TextureConfig.h"
++
++#ifdef _WIN32
++#include <Windows.h>
++#include <mmsystem.h>
++#pragma comment(lib, "winmm.lib")
++#endif
 +
 +namespace VideoCommon
 +{
 +namespace
 +{
++using Category = SkylanderQuickMenu::Category;
++
 +constexpr int COLUMNS = 5;
 +constexpr size_t MAX_RECENT = 9;
-+constexpr u32 MAX_PORTRAIT_SIZE = 512;
-+constexpr int TEXTURE_LOADS_PER_FRAME = 2;
++constexpr u32 MAX_PORTRAIT_SIZE = 384;
++constexpr int TEXTURE_LOADS_PER_FRAME = 3;
++constexpr double TOAST_TIME = 1.8;
++constexpr float PI = 3.14159265358979f;
 +
-+constexpr ImU32 COLOR_TITLE = IM_COL32(255, 205, 80, 255);
-+constexpr ImU32 COLOR_TEXT = IM_COL32(235, 235, 240, 255);
-+constexpr ImU32 COLOR_DIM = IM_COL32(150, 150, 165, 255);
-+constexpr ImU32 COLOR_ACCENT = IM_COL32(255, 170, 40, 255);
-+constexpr ImU32 COLOR_ACCENT_DARK = IM_COL32(58, 42, 16, 255);
-+constexpr ImU32 COLOR_SLOT_BG = IM_COL32(40, 40, 55, 255);
-+constexpr ImU32 COLOR_SLOT_SELECTED_BG = IM_COL32(120, 70, 10, 255);
-+constexpr ImU32 COLOR_CARD_BG = IM_COL32(28, 28, 42, 255);
-+constexpr ImU32 COLOR_CARD_SELECTED_BG = IM_COL32(58, 42, 16, 255);
-+constexpr ImU32 COLOR_TAG_BG = IM_COL32(44, 44, 58, 255);
++// The menu is laid out on a 1280x720 reference screen and scaled to fit the real one.
++constexpr float REF_W = 1280.0f;
++constexpr float REF_H = 720.0f;
++// Panel, in reference pixels. Everything else is relative to the panel's top-left corner.
++constexpr float PANEL_W = 1200.0f;
++constexpr float PANEL_H = 636.0f;
++constexpr float PANEL_CX = 640.0f;
++constexpr float PANEL_CY = 362.0f;
++// Figure grid (scrolling area).
++constexpr float GRID_X0 = 347.0f;
++constexpr float GRID_Y0 = 47.0f;
++constexpr float GRID_X1 = 1167.0f;
++constexpr float GRID_Y1 = 569.0f;
++constexpr float GRID_PAD_T = 16.0f;
++constexpr float GRID_PAD_B = 18.0f;
++constexpr float CONTENT_X0 = GRID_X0 + 8.0f;
++constexpr float CONTENT_W = (GRID_X1 - GRID_X0) - 8.0f - 14.0f - 8.0f;  // minus scrollbar
++constexpr float CARD_GAP = 14.0f;
++constexpr float CARD_W = (CONTENT_W - CARD_GAP * (COLUMNS - 1)) / COLUMNS;
++constexpr float TILE = CARD_W - 16.0f;
++constexpr float CARD_H = TILE + 42.5f;
++constexpr float SECTION_HEAD = 44.0f;  // 6 margin + 28 header + 10 gap
++constexpr float SECTION_GAP = 14.0f;
 +
-+using Category = SkylanderQuickMenu::Category;
++// Font metrics: (ascent - descent) / em, so CSS-style sizes map onto ImGui's pixel heights.
++constexpr float K_TITLE = 1.143f;
++constexpr float K_BODY = 1.364f;
++
++// ---------------------------------------------------------------------------------------------
++// Colours
++
++struct RGBA
++{
++  float r = 0, g = 0, b = 0, a = 1;
++};
++
++constexpr RGBA Hex(u32 rgb, float a = 1.0f)
++{
++  return {static_cast<float>((rgb >> 16) & 0xFF) / 255.0f,
++          static_cast<float>((rgb >> 8) & 0xFF) / 255.0f, static_cast<float>(rgb & 0xFF) / 255.0f,
++          a};
++}
++
++RGBA FromImU32(ImU32 c)
++{
++  return {static_cast<float>(c & 0xFF) / 255.0f, static_cast<float>((c >> 8) & 0xFF) / 255.0f,
++          static_cast<float>((c >> 16) & 0xFF) / 255.0f,
++          static_cast<float>((c >> 24) & 0xFF) / 255.0f};
++}
++
++RGBA Mix(const RGBA& x, const RGBA& y, float t)
++{
++  return {x.r + (y.r - x.r) * t, x.g + (y.g - x.g) * t, x.b + (y.b - x.b) * t,
++          x.a + (y.a - x.a) * t};
++}
++
++RGBA WithAlpha(RGBA c, float a)
++{
++  c.a = a;
++  return c;
++}
++
++// `top` at `alpha` opacity over an opaque `under`.
++RGBA Over(const RGBA& top, float alpha, const RGBA& under)
++{
++  return {under.r + (top.r - under.r) * alpha, under.g + (top.g - under.g) * alpha,
++          under.b + (top.b - under.b) * alpha, 1.0f};
++}
++
++ImU32 ToU32(const RGBA& c, float alpha_mul = 1.0f)
++{
++  const auto ch = [](float v) { return static_cast<int>(std::clamp(v, 0.0f, 1.0f) * 255.0f + 0.5f); };
++  return IM_COL32(ch(c.r), ch(c.g), ch(c.b), ch(c.a * alpha_mul));
++}
++
++struct Stop
++{
++  float t;
++  RGBA c;
++};
++
++RGBA Eval(std::span<const Stop> stops, float t)
++{
++  if (t <= stops.front().t)
++    return stops.front().c;
++  for (size_t i = 1; i < stops.size(); ++i)
++  {
++    if (t <= stops[i].t)
++    {
++      const float span = std::max(stops[i].t - stops[i - 1].t, 1e-6f);
++      return Mix(stops[i - 1].c, stops[i].c, (t - stops[i - 1].t) / span);
++    }
++  }
++  return stops.back().c;
++}
++
++RGBA CategoryColor(Category category, ImU32 fallback)
++{
++  switch (category)
++  {
++  case Category::Magic:
++    return Hex(0xa66bff);
++  case Category::Fire:
++    return Hex(0xff6a2b);
++  case Category::Air:
++    return Hex(0x5cc8ff);
++  case Category::Life:
++    return Hex(0x58c23a);
++  case Category::Undead:
++    return Hex(0xa59cd6);
++  case Category::Earth:
++    return Hex(0xd08a3e);
++  case Category::Water:
++    return Hex(0x3b86ff);
++  case Category::Tech:
++    return Hex(0xf4b400);
++  case Category::Dark:
++    return Hex(0x8a6fd1);
++  case Category::Light:
++    return Hex(0xffe27a);
++  case Category::Sidekick:
++    return Hex(0xff8fb1);
++  case Category::Item:
++    return Hex(0xe9c46a);
++  case Category::Trap:
++    return Hex(0x6fd6c4);
++  default:
++    return WithAlpha(FromImU32(fallback), 1.0f);
++  }
++}
++
++// ---------------------------------------------------------------------------------------------
++// Element glyphs: tiny SVG paths on a 24x24 grid, flattened once into polylines.
++
++constexpr const char* GLYPH_CLOCK = "M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zM12 7.5V12l3 2";
++
++const char* CategoryGlyph(Category category)
++{
++  switch (category)
++  {
++  case Category::Magic:
++    return "M12 2.5l2.8 6.3 6.9.6-5.2 4.6 1.6 6.8L12 17.2l-6.1 3.6 1.6-6.8-5.2-4.6 6.9-.6z";
++  case Category::Fire:
++    return "M12 2.5c1.2 3.6 5.5 5.8 5.5 11a5.5 5.5 0 0 1-11 0c0-2.8 1.6-4.3 2.4-6.4.9 1 1.6 2.3 "
++           "1.6 3.9 1.6-2.2 1.9-5 1.5-8.5z";
++  case Category::Air:
++    return "M3 8h10.5a3 3 0 1 0-3-3M3 12h15a3 3 0 1 1-3 3M3 16h7.5";
++  case Category::Life:
++    return "M5 19c0-8.5 5.5-14 15-14.5C19.5 14 14 19 5 19zM5 19l8.5-8.5";
++  case Category::Undead:
++    return "M15.5 3.2A9 9 0 1 0 20.8 15 7.2 7.2 0 0 1 15.5 3.2z";
++  case Category::Earth:
++    return "M2 20l7-12.5 4.2 6.3 3-4.3L22 20z";
++  case Category::Water:
++    return "M12 2.8c3.6 5 6.5 8.4 6.5 11.7a6.5 6.5 0 0 1-13 0C5.5 11.2 8.4 7.8 12 2.8z";
++  case Category::Tech:
++    return "M12 8.5a3.5 3.5 0 1 0 0 7 3.5 3.5 0 0 0 0-7zM12 2.5v3M12 18.5v3M2.5 12h3M18.5 "
++           "12h3M5.3 5.3l2.1 2.1M16.6 16.6l2.1 2.1M5.3 18.7l2.1-2.1M16.6 7.4l2.1-2.1";
++  case Category::Dark:
++    return "M12 3l2.4 6.6L21 12l-6.6 2.4L12 21l-2.4-6.6L3 12l6.6-2.4z";
++  case Category::Light:
++    return "M12 7.5a4.5 4.5 0 1 0 0 9 4.5 4.5 0 0 0 0-9zM12 2v3M12 19v3M2 12h3M19 12h3";
++  case Category::Sidekick:
++    return "M12 20s-7.5-4.6-7.5-10A4.2 4.2 0 0 1 12 7.4 4.2 4.2 0 0 1 19.5 10c0 5.4-7.5 10-7.5 "
++           "10z";
++  case Category::Item:
++    return "M6.5 3.5h11l4 5.5L12 20.5 2.5 9zM2.5 9h19M9.5 3.5L12 20.5l2.5-17";
++  case Category::Trap:
++    return "M12 2.5l6 7-6 12-6-12zM6 9.5h12";
++  default:
++    return "M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18z";
++  }
++}
++
++struct Glyph
++{
++  std::vector<std::vector<ImVec2>> paths;
++  std::vector<bool> closed;
++};
++
++class PathParser
++{
++public:
++  explicit PathParser(const char* s) : m_s(s) {}
++
++  Glyph Parse()
++  {
++    char cmd = 0;
++    while (true)
++    {
++      SkipSeparators();
++      if (!*m_s)
++        break;
++      if (std::isalpha(static_cast<unsigned char>(*m_s)))
++        cmd = *m_s++;
++      else if (cmd == 'M')
++        cmd = 'L';
++      else if (cmd == 'm')
++        cmd = 'l';
++      if (!Command(cmd))
++        break;
++    }
++    Flush(false);
++    return std::move(m_glyph);
++  }
++
++private:
++  void SkipSeparators()
++  {
++    while (*m_s == ' ' || *m_s == ',' || *m_s == '\n' || *m_s == '\t')
++      ++m_s;
++  }
++
++  bool Number(float* out)
++  {
++    SkipSeparators();
++    const char* start = m_s;
++    if (*m_s == '-' || *m_s == '+')
++      ++m_s;
++    bool dot = false;
++    bool digits = false;
++    while (true)
++    {
++      if (*m_s >= '0' && *m_s <= '9')
++      {
++        digits = true;
++        ++m_s;
++      }
++      else if (*m_s == '.' && !dot)
++      {
++        dot = true;
++        ++m_s;
++      }
++      else
++      {
++        break;
++      }
++    }
++    if (!digits)
++    {
++      m_s = start;
++      return false;
++    }
++    *out = std::strtof(std::string(start, m_s).c_str(), nullptr);
++    return true;
++  }
++
++  bool Flag(bool* out)
++  {
++    SkipSeparators();
++    if (*m_s != '0' && *m_s != '1')
++      return false;
++    *out = *m_s++ == '1';
++    return true;
++  }
++
++  void Flush(bool closed)
++  {
++    if (m_current.size() >= 2)
++    {
++      m_glyph.paths.push_back(m_current);
++      m_glyph.closed.push_back(closed);
++    }
++    m_current.clear();
++  }
++
++  void LineTo(ImVec2 p)
++  {
++    if (m_current.empty())
++      m_current.push_back(m_pos);
++    m_current.push_back(p);
++    m_pos = p;
++  }
++
++  void CubicTo(ImVec2 c1, ImVec2 c2, ImVec2 p)
++  {
++    const ImVec2 p0 = m_pos;
++    constexpr int segments = 12;
++    for (int i = 1; i <= segments; ++i)
++    {
++      const float t = static_cast<float>(i) / segments;
++      const float u = 1.0f - t;
++      const float w0 = u * u * u, w1 = 3 * u * u * t, w2 = 3 * u * t * t, w3 = t * t * t;
++      LineTo(ImVec2(w0 * p0.x + w1 * c1.x + w2 * c2.x + w3 * p.x,
++                    w0 * p0.y + w1 * c1.y + w2 * c2.y + w3 * p.y));
++    }
++    m_last_c2 = c2;
++  }
++
++  void ArcTo(float rx, float ry, bool large, bool sweep, ImVec2 p)
++  {
++    const ImVec2 p1 = m_pos;
++    rx = std::abs(rx);
++    ry = std::abs(ry);
++    if (rx < 1e-4f || ry < 1e-4f)
++    {
++      LineTo(p);
++      return;
++    }
++    const float x1p = (p1.x - p.x) * 0.5f;
++    const float y1p = (p1.y - p.y) * 0.5f;
++    const float lambda = x1p * x1p / (rx * rx) + y1p * y1p / (ry * ry);
++    if (lambda > 1.0f)
++    {
++      rx *= std::sqrt(lambda);
++      ry *= std::sqrt(lambda);
++    }
++    const float num = rx * rx * ry * ry - rx * rx * y1p * y1p - ry * ry * x1p * x1p;
++    const float den = rx * rx * y1p * y1p + ry * ry * x1p * x1p;
++    float coef = den > 0.0f ? std::sqrt(std::max(0.0f, num / den)) : 0.0f;
++    if (large == sweep)
++      coef = -coef;
++    const float cxp = coef * rx * y1p / ry;
++    const float cyp = -coef * ry * x1p / rx;
++    const float cx = cxp + (p1.x + p.x) * 0.5f;
++    const float cy = cyp + (p1.y + p.y) * 0.5f;
++    const auto angle = [](float ux, float uy, float vx, float vy) {
++      return std::atan2(ux * vy - uy * vx, ux * vx + uy * vy);
++    };
++    const float ux = (x1p - cxp) / rx, uy = (y1p - cyp) / ry;
++    const float vx = (-x1p - cxp) / rx, vy = (-y1p - cyp) / ry;
++    const float theta = angle(1.0f, 0.0f, ux, uy);
++    float delta = angle(ux, uy, vx, vy);
++    if (!sweep && delta > 0.0f)
++      delta -= 2.0f * PI;
++    else if (sweep && delta < 0.0f)
++      delta += 2.0f * PI;
++    const int segments = std::max(2, static_cast<int>(std::abs(delta) / (PI / 12.0f)));
++    for (int i = 1; i <= segments; ++i)
++    {
++      const float a = theta + delta * static_cast<float>(i) / static_cast<float>(segments);
++      LineTo(i == segments ? p : ImVec2(cx + rx * std::cos(a), cy + ry * std::sin(a)));
++    }
++  }
++
++  bool Command(char cmd)
++  {
++    const bool rel = std::islower(static_cast<unsigned char>(cmd)) != 0;
++    const ImVec2 base = rel ? m_pos : ImVec2(0, 0);
++    float a = 0, b = 0, c = 0, d = 0, e = 0, f = 0;
++    bool fa = false, fs = false;
++    switch (std::toupper(static_cast<unsigned char>(cmd)))
++    {
++    case 'M':
++      if (!Number(&a) || !Number(&b))
++        return false;
++      Flush(false);
++      m_pos = ImVec2(base.x + a, base.y + b);
++      m_start = m_pos;
++      m_last_c2 = m_pos;
++      return true;
++    case 'L':
++      if (!Number(&a) || !Number(&b))
++        return false;
++      LineTo(ImVec2(base.x + a, base.y + b));
++      m_last_c2 = m_pos;
++      return true;
++    case 'H':
++      if (!Number(&a))
++        return false;
++      LineTo(ImVec2(rel ? m_pos.x + a : a, m_pos.y));
++      m_last_c2 = m_pos;
++      return true;
++    case 'V':
++      if (!Number(&a))
++        return false;
++      LineTo(ImVec2(m_pos.x, rel ? m_pos.y + a : a));
++      m_last_c2 = m_pos;
++      return true;
++    case 'C':
++      if (!Number(&a) || !Number(&b) || !Number(&c) || !Number(&d) || !Number(&e) || !Number(&f))
++        return false;
++      CubicTo(ImVec2(base.x + a, base.y + b), ImVec2(base.x + c, base.y + d),
++              ImVec2(base.x + e, base.y + f));
++      return true;
++    case 'S':
++    {
++      if (!Number(&c) || !Number(&d) || !Number(&e) || !Number(&f))
++        return false;
++      const ImVec2 c1(2.0f * m_pos.x - m_last_c2.x, 2.0f * m_pos.y - m_last_c2.y);
++      CubicTo(c1, ImVec2(base.x + c, base.y + d), ImVec2(base.x + e, base.y + f));
++      return true;
++    }
++    case 'A':
++      if (!Number(&a) || !Number(&b) || !Number(&c) || !Flag(&fa) || !Flag(&fs) || !Number(&e) ||
++          !Number(&f))
++      {
++        return false;
++      }
++      ArcTo(a, b, fa, fs, ImVec2(base.x + e, base.y + f));
++      m_last_c2 = m_pos;
++      return true;
++    case 'Z':
++      Flush(true);
++      m_pos = m_start;
++      m_last_c2 = m_pos;
++      return true;
++    default:
++      return false;
++    }
++  }
++
++  const char* m_s;
++  ImVec2 m_pos{0, 0};
++  ImVec2 m_start{0, 0};
++  ImVec2 m_last_c2{0, 0};
++  std::vector<ImVec2> m_current;
++  Glyph m_glyph;
++};
++
++const Glyph& GetGlyph(const char* path)
++{
++  static std::map<const char*, Glyph> cache;
++  auto it = cache.find(path);
++  if (it == cache.end())
++    it = cache.emplace(path, PathParser(path).Parse()).first;
++  return it->second;
++}
++
++// ---------------------------------------------------------------------------------------------
++// Easing
++
++float CubicBezier(float x1, float y1, float x2, float y2, float t)
++{
++  t = std::clamp(t, 0.0f, 1.0f);
++  const auto bez = [](float p1, float p2, float s) {
++    const float u = 1.0f - s;
++    return 3.0f * u * u * s * p1 + 3.0f * u * s * s * p2 + s * s * s;
++  };
++  float lo = 0.0f, hi = 1.0f, s = t;
++  for (int i = 0; i < 24; ++i)
++  {
++    s = (lo + hi) * 0.5f;
++    if (bez(x1, x2, s) < t)
++      lo = s;
++    else
++      hi = s;
++  }
++  return bez(y1, y2, s);
++}
++
++float EaseInOut(float t)
++{
++  return CubicBezier(0.42f, 0.0f, 0.58f, 1.0f, t);
++}
++
++float Spring(float t)  // the springy cubic-bezier(.3,1.7,.5,1) used for cards and slots
++{
++  return CubicBezier(0.3f, 1.7f, 0.5f, 1.0f, t);
++}
++
++// ---------------------------------------------------------------------------------------------
++// Drawing
++
++float Dot(ImVec2 a, ImVec2 b)
++{
++  return a.x * b.x + a.y * b.y;
++}
++ImVec2 Normalize(ImVec2 v)
++{
++  const float len = std::sqrt(v.x * v.x + v.y * v.y);
++  return len > 1e-6f ? v * (1.0f / len) : ImVec2(0, 0);
++}
++
++struct FontRef
++{
++  ImFont* font = nullptr;
++  float k = 1.0f;
++};
++
++// Maps reference-pixel coordinates to the screen, with a uniform scale and an overall opacity.
++struct Painter
++{
++  ImDrawList* dl = nullptr;
++  ImVec2 origin{0, 0};
++  float u = 1.0f;
++  float alpha = 1.0f;
++
++  ImVec2 P(float x, float y) const { return {origin.x + x * u, origin.y + y * u}; }
++  float S(float v) const { return v * u; }
++  ImU32 C(const RGBA& c, float a = 1.0f) const { return ToU32(c, alpha * a); }
++
++  // A painter for a child box whose top-left is (x, y), scaled by s around its own centre.
++  Painter Sub(float x, float y, float w, float h, float s, float dy = 0.0f) const
++  {
++    Painter p = *this;
++    p.u = u * s;
++    p.origin = P(x + w * 0.5f - w * 0.5f * s, y + h * 0.5f - h * 0.5f * s + dy);
++    return p;
++  }
++};
++
++void RoundRectPoints(std::vector<ImVec2>* out, ImVec2 a, ImVec2 b, float r, int segments = 0)
++{
++  out->clear();
++  r = std::max(0.0f, std::min({r, (b.x - a.x) * 0.5f, (b.y - a.y) * 0.5f}));
++  if (r < 0.5f && segments <= 0)
++  {
++    *out = {a, ImVec2(b.x, a.y), b, ImVec2(a.x, b.y)};
++    return;
++  }
++  const int n = segments > 0 ? segments : std::clamp(static_cast<int>(r / 1.5f), 3, 14);
++  const ImVec2 centres[4] = {ImVec2(a.x + r, a.y + r), ImVec2(b.x - r, a.y + r),
++                             ImVec2(b.x - r, b.y - r), ImVec2(a.x + r, b.y - r)};
++  for (int corner = 0; corner < 4; ++corner)
++  {
++    const float start = PI + static_cast<float>(corner) * PI * 0.5f;
++    for (int i = 0; i <= n; ++i)
++    {
++      const float ang = start + PI * 0.5f * static_cast<float>(i) / static_cast<float>(n);
++      out->emplace_back(centres[corner].x + r * std::cos(ang), centres[corner].y + r * std::sin(ang));
++    }
++  }
++}
++
++void CirclePoints(std::vector<ImVec2>* out, ImVec2 c, float r, int segments = 0)
++{
++  out->clear();
++  const int n = segments > 0 ? segments : std::clamp(static_cast<int>(r * 0.7f), 24, 120);
++  for (int i = 0; i < n; ++i)
++  {
++    const float ang = 2.0f * PI * static_cast<float>(i) / static_cast<float>(n);
++    out->emplace_back(c.x + r * std::cos(ang), c.y + r * std::sin(ang));
++  }
++}
++
++// Fills a convex polygon with a per-vertex colour function (gradients), with an antialiased edge.
++template <typename ColorFn>
++void FillShaded(ImDrawList* dl, const std::vector<ImVec2>& pts, ImVec2 centre, ColorFn&& color)
++{
++  const int n = static_cast<int>(pts.size());
++  if (n < 3)
++    return;
++
++  float area = 0.0f;
++  for (int i = 0; i < n; ++i)
++  {
++    const ImVec2& p = pts[i];
++    const ImVec2& q = pts[(i + 1) % n];
++    area += p.x * q.y - q.x * p.y;
++  }
++  const float side = area >= 0.0f ? 1.0f : -1.0f;
++
++  const ImVec2 uv = ImGui::GetFontTexUvWhitePixel();
++  const int vtx_count = 1 + 3 * n;
++  dl->PrimReserve(15 * n, vtx_count);
++  const unsigned int base = dl->_VtxCurrentIdx;
++
++  dl->PrimWriteVtx(centre, uv, color(centre));
++  for (int i = 0; i < n; ++i)
++  {
++    const ImVec2 mid = (centre + pts[i]) * 0.5f;
++    dl->PrimWriteVtx(mid, uv, color(mid));
++  }
++  std::vector<ImVec2> normals(n);
++  for (int i = 0; i < n; ++i)
++  {
++    const ImVec2 prev = pts[(i + n - 1) % n];
++    const ImVec2 next = pts[(i + 1) % n];
++    const ImVec2 e1 = pts[i] - prev;
++    const ImVec2 e2 = next - pts[i];
++    ImVec2 nrm = Normalize(Normalize(ImVec2(e1.y, -e1.x) * side) + Normalize(ImVec2(e2.y, -e2.x) * side));
++    if (nrm.x == 0.0f && nrm.y == 0.0f)
++      nrm = Normalize(pts[i] - centre);
++    normals[i] = nrm;
++  }
++  for (int i = 0; i < n; ++i)
++  {
++    const ImVec2 p = pts[i] - normals[i] * 0.5f;
++    dl->PrimWriteVtx(p, uv, color(pts[i]));
++  }
++  for (int i = 0; i < n; ++i)
++  {
++    const ImVec2 p = pts[i] + normals[i] * 0.5f;
++    dl->PrimWriteVtx(p, uv, color(pts[i]) & ~IM_COL32_A_MASK);
++  }
++
++  const auto idx = [&](int k) { dl->PrimWriteIdx(static_cast<ImDrawIdx>(base + k)); };
++  for (int i = 0; i < n; ++i)
++  {
++    const int j = (i + 1) % n;
++    idx(0), idx(1 + i), idx(1 + j);
++    idx(1 + i), idx(1 + n + i), idx(1 + n + j);
++    idx(1 + i), idx(1 + n + j), idx(1 + j);
++    idx(1 + n + i), idx(1 + 2 * n + i), idx(1 + 2 * n + j);
++    idx(1 + n + i), idx(1 + 2 * n + j), idx(1 + n + j);
++  }
++}
++
++// Sutherland-Hodgman: clips `poly` to the convex polygon `clip`.
++std::vector<ImVec2> ClipConvex(std::vector<ImVec2> poly, const std::vector<ImVec2>& clip)
++{
++  const int n = static_cast<int>(clip.size());
++  float area = 0.0f;
++  for (int i = 0; i < n; ++i)
++    area += clip[i].x * clip[(i + 1) % n].y - clip[(i + 1) % n].x * clip[i].y;
++  const float side = area >= 0.0f ? 1.0f : -1.0f;
++
++  for (int i = 0; i < n && !poly.empty(); ++i)
++  {
++    const ImVec2 a = clip[i];
++    const ImVec2 b = clip[(i + 1) % n];
++    const auto inside = [&](ImVec2 p) {
++      return side * ((b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x)) >= 0.0f;
++    };
++    std::vector<ImVec2> out;
++    for (size_t k = 0; k < poly.size(); ++k)
++    {
++      const ImVec2 p = poly[k];
++      const ImVec2 q = poly[(k + 1) % poly.size()];
++      const bool pin = inside(p), qin = inside(q);
++      if (pin)
++        out.push_back(p);
++      if (pin != qin)
++      {
++        const float d1 = (b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x);
++        const float d2 = (b.x - a.x) * (q.y - a.y) - (b.y - a.y) * (q.x - a.x);
++        const float t = d1 / (d1 - d2);
++        out.push_back(p + (q - p) * t);
++      }
++    }
++    poly = std::move(out);
++  }
++  return poly;
++}
++
++// Blurred shape (box-shadow lookalike): rings around the edge following a Gaussian falloff.
++// `ring(e, out)` writes the shape grown by `e` screen pixels; every ring has the same point count.
++template <typename RingFn>
++void BlurredShape(ImDrawList* dl, ImVec2 centre, float blur, ImU32 col, RingFn&& ring)
++{
++  constexpr int RINGS = 5;
++  constexpr float offsets[RINGS] = {-1.0f, -0.5f, 0.0f, 0.5f, 1.0f};
++  constexpr float cover[RINGS] = {0.977f, 0.841f, 0.5f, 0.159f, 0.0f};
++  std::array<std::vector<ImVec2>, RINGS> rings;
++  for (int k = 0; k < RINGS; ++k)
++    ring(offsets[k] * blur, &rings[k]);
++  const int n = static_cast<int>(rings[0].size());
++  if (n < 3)
++    return;
++
++  const float base_a = static_cast<float>((col >> IM_COL32_A_SHIFT) & 0xFF);
++  const auto with_cover = [&](float c) {
++    return (col & ~IM_COL32_A_MASK) |
++           (static_cast<ImU32>(base_a * c + 0.5f) << IM_COL32_A_SHIFT);
++  };
++  const ImVec2 uv = ImGui::GetFontTexUvWhitePixel();
++  dl->PrimReserve(3 * n + 6 * n * (RINGS - 1), 1 + n * RINGS);
++  const unsigned int base = dl->_VtxCurrentIdx;
++  dl->PrimWriteVtx(centre, uv, with_cover(cover[0]));
++  for (int k = 0; k < RINGS; ++k)
++  {
++    const ImU32 c = with_cover(cover[k]);
++    for (const ImVec2& p : rings[k])
++      dl->PrimWriteVtx(p, uv, c);
++  }
++  const auto idx = [&](int v) { dl->PrimWriteIdx(static_cast<ImDrawIdx>(base + v)); };
++  for (int i = 0; i < n; ++i)
++  {
++    const int j = (i + 1) % n;
++    idx(0), idx(1 + i), idx(1 + j);
++    for (int k = 0; k + 1 < RINGS; ++k)
++    {
++      const int a0 = 1 + k * n, a1 = 1 + (k + 1) * n;
++      idx(a0 + i), idx(a1 + i), idx(a1 + j);
++      idx(a0 + i), idx(a1 + j), idx(a0 + j);
++    }
++  }
++}
++
++void SoftShadow(const Painter& pt, float x0, float y0, float x1, float y1, float r, float blur,
++                float spread, float dx, float dy, const RGBA& color)
++{
++  const ImU32 col = pt.C(color);
++  if (((col >> IM_COL32_A_SHIFT) & 0xFF) == 0)
++    return;
++  const ImVec2 a = pt.P(x0 + dx - spread, y0 + dy - spread);
++  const ImVec2 b = pt.P(x1 + dx + spread, y1 + dy + spread);
++  const float rr = pt.S(r + spread);
++  const float min_e = -std::min(b.x - a.x, b.y - a.y) * 0.5f + 0.5f;
++  BlurredShape(pt.dl, (a + b) * 0.5f, pt.S(blur), col, [&](float e, std::vector<ImVec2>* out) {
++    e = std::max(e, min_e);
++    RoundRectPoints(out, a - ImVec2(e, e), b + ImVec2(e, e), std::max(0.0f, rr + e), 8);
++  });
++}
++
++void SoftGlowCircle(const Painter& pt, float cx, float cy, float r, float blur, const RGBA& color)
++{
++  const ImU32 col = pt.C(color);
++  if (((col >> IM_COL32_A_SHIFT) & 0xFF) == 0)
++    return;
++  const ImVec2 c = pt.P(cx, cy);
++  const float rr = pt.S(r);
++  BlurredShape(pt.dl, c, pt.S(blur), col, [&](float e, std::vector<ImVec2>* out) {
++    CirclePoints(out, c, std::max(0.5f, rr + e), 64);
++  });
++}
++
++// Radial "tile" background used for portraits: element colour fading into deep purple.
++void FillTile(const Painter& pt, std::vector<ImVec2>* scratch, float x0, float y0, float x1,
++              float y1, float r, const RGBA& color, const RGBA& under, bool circle)
++{
++  const float w = x1 - x0, h = y1 - y0;
++  const ImVec2 gc = pt.P(x0 + w * 0.5f, y0 + h * 0.3f);
++  const float gr = pt.S(std::sqrt(w * w * 0.25f + h * h * 0.49f));
++  const Stop stops[] = {{0.0f, color}, {0.45f, Over(color, 0.69f, under)}, {1.0f, Hex(0x160b2c)}};
++  if (circle)
++    CirclePoints(scratch, pt.P(x0 + w * 0.5f, y0 + h * 0.5f), pt.S(w * 0.5f));
++  else
++    RoundRectPoints(scratch, pt.P(x0, y0), pt.P(x1, y1), pt.S(r));
++  FillShaded(pt.dl, *scratch, gc, [&](ImVec2 p) {
++    const ImVec2 d = p - gc;
++    return pt.C(Eval(stops, std::sqrt(Dot(d, d)) / gr));
++  });
++}
++
++void StrokeGlyph(const Painter& pt, const char* path, float x, float y, float size,
++                 float stroke_units, ImU32 col)
++{
++  const Glyph& glyph = GetGlyph(path);
++  const float s = size / 24.0f;
++  for (size_t i = 0; i < glyph.paths.size(); ++i)
++  {
++    pt.dl->PathClear();
++    for (const ImVec2& p : glyph.paths[i])
++      pt.dl->PathLineTo(pt.P(x + p.x * s, y + p.y * s));
++    pt.dl->PathStroke(col, glyph.closed[i] ? ImDrawFlags_Closed : ImDrawFlags_None,
++                      pt.S(stroke_units * s));
++  }
++}
++
++// Text, sized like CSS (font-size in reference px), with optional letter spacing.
++size_t Utf8Length(unsigned char c)
++{
++  if (c < 0x80)
++    return 1;
++  if ((c >> 5) == 0x6)
++    return 2;
++  if ((c >> 4) == 0xE)
++    return 3;
++  if ((c >> 3) == 0x1E)
++    return 4;
++  return 1;
++}
++
++float TextWidth(const FontRef& f, float px, std::string_view s, float spacing = 0.0f)
++{
++  ImFont* font = f.font ? f.font : ImGui::GetFont();
++  const float size = px * f.k;
++  if (spacing == 0.0f)
++    return font->CalcTextSizeA(size, FLT_MAX, 0.0f, s.data(), s.data() + s.size()).x;
++  float w = 0.0f;
++  for (size_t i = 0; i < s.size();)
++  {
++    const size_t len = std::min(Utf8Length(static_cast<unsigned char>(s[i])), s.size() - i);
++    w += font->CalcTextSizeA(size, FLT_MAX, 0.0f, s.data() + i, s.data() + i + len).x + spacing;
++    i += len;
++  }
++  return w;
++}
++
++// Draws text whose CSS line box starts at `line_top` with height `line_h` (all screen px).
++void DrawTextAt(ImDrawList* dl, const FontRef& f, float px, float x, float line_top, float line_h,
++                ImU32 col, std::string_view s, float spacing = 0.0f)
++{
++  ImFont* font = f.font ? f.font : ImGui::GetFont();
++  const float size = px * f.k;
++  const float y = line_top + (line_h - size) * 0.5f;
++  if (spacing == 0.0f)
++  {
++    dl->AddText(font, size, ImVec2(x, y), col, s.data(), s.data() + s.size());
++    return;
++  }
++  for (size_t i = 0; i < s.size();)
++  {
++    const size_t len = std::min(Utf8Length(static_cast<unsigned char>(s[i])), s.size() - i);
++    dl->AddText(font, size, ImVec2(x, y), col, s.data() + i, s.data() + i + len);
++    x += font->CalcTextSizeA(size, FLT_MAX, 0.0f, s.data() + i, s.data() + i + len).x + spacing;
++    i += len;
++  }
++}
++
++void DrawOutlinedText(ImDrawList* dl, const FontRef& f, float px, float x, float line_top,
++                      float line_h, ImU32 fill, ImU32 outline, float width, std::string_view s)
++{
++  constexpr int steps = 12;
++  for (int i = 0; i < steps; ++i)
++  {
++    const float a = 2.0f * PI * static_cast<float>(i) / steps;
++    DrawTextAt(dl, f, px, x + std::cos(a) * width, line_top + std::sin(a) * width, line_h, outline,
++               s);
++  }
++  DrawTextAt(dl, f, px, x, line_top, line_h, fill, s);
++}
++
++std::string Ellipsize(const FontRef& f, float px, const std::string& s, float max_w)
++{
++  if (TextWidth(f, px, s) <= max_w)
++    return s;
++  static constexpr std::string_view ellipsis = "\xE2\x80\xA6";
++  std::string out = s;
++  while (!out.empty())
++  {
++    // Drop one UTF-8 character from the end.
++    size_t cut = out.size() - 1;
++    while (cut > 0 && (static_cast<unsigned char>(out[cut]) & 0xC0) == 0x80)
++      --cut;
++    out.resize(cut);
++    while (!out.empty() && out.back() == ' ')
++      out.pop_back();
++    if (TextWidth(f, px, out + std::string(ellipsis)) <= max_w)
++      break;
++  }
++  return out + std::string(ellipsis);
++}
++
++std::string Initials(const std::string& name)
++{
++  std::vector<std::string> words;
++  std::string word;
++  for (size_t i = 0; i < name.size(); ++i)
++  {
++    const char c = name[i];
++    if (c == '\'')
++      continue;
++    // Right single quotation mark (U+2019) counts as an apostrophe too.
++    if (static_cast<unsigned char>(c) == 0xE2 && i + 2 < name.size() &&
++        static_cast<unsigned char>(name[i + 1]) == 0x80 &&
++        static_cast<unsigned char>(name[i + 2]) == 0x99)
++    {
++      i += 2;
++      continue;
++    }
++    const bool alnum = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9');
++    if (alnum)
++    {
++      word += c;
++    }
++    else if (!word.empty())
++    {
++      words.push_back(word);
++      word.clear();
++    }
++  }
++  if (!word.empty())
++    words.push_back(word);
++  const auto upper = [](char c) { return static_cast<char>(std::toupper(static_cast<unsigned char>(c))); };
++  const auto lower = [](char c) { return static_cast<char>(std::tolower(static_cast<unsigned char>(c))); };
++  if (words.empty())
++    return "?";
++  if (words.size() > 1)
++    return std::string{upper(words[0][0]), upper(words[1][0])};
++  std::string result(1, upper(words[0][0]));
++  if (words[0].size() > 1)
++    result += lower(words[0][1]);
++  return result;
++}
++
++// Area-averaging shrink (premultiplied) so big photos become small, clean textures.
++void ShrinkRGBA(Common::UniqueBuffer<u8>* data, u32* width, u32* height)
++{
++  const u32 largest = std::max(*width, *height);
++  if (largest <= MAX_PORTRAIT_SIZE)
++    return;
++
++  const u32 src_w = *width, src_h = *height;
++  const u32 new_w = std::max(1u, src_w * MAX_PORTRAIT_SIZE / largest);
++  const u32 new_h = std::max(1u, src_h * MAX_PORTRAIT_SIZE / largest);
++  Common::UniqueBuffer<u8> out(size_t{new_w} * new_h * 4);
++  const u8* src = data->data();
++  for (u32 y = 0; y < new_h; ++y)
++  {
++    const u32 sy0 = y * src_h / new_h;
++    const u32 sy1 = std::max(sy0 + 1, (y + 1) * src_h / new_h);
++    for (u32 x = 0; x < new_w; ++x)
++    {
++      const u32 sx0 = x * src_w / new_w;
++      const u32 sx1 = std::max(sx0 + 1, (x + 1) * src_w / new_w);
++      double r = 0, g = 0, b = 0, a = 0;
++      for (u32 sy = sy0; sy < sy1; ++sy)
++      {
++        const u8* row = src + (size_t{sy} * src_w) * 4;
++        for (u32 sx = sx0; sx < sx1; ++sx)
++        {
++          const u8* p = row + size_t{sx} * 4;
++          const double pa = p[3] / 255.0;
++          r += p[0] * pa;
++          g += p[1] * pa;
++          b += p[2] * pa;
++          a += pa;
++        }
++      }
++      const double count = static_cast<double>((sy1 - sy0) * (sx1 - sx0));
++      u8* o = out.data() + (size_t{y} * new_w + x) * 4;
++      if (a > 0.0)
++      {
++        o[0] = static_cast<u8>(std::clamp(r / a, 0.0, 255.0));
++        o[1] = static_cast<u8>(std::clamp(g / a, 0.0, 255.0));
++        o[2] = static_cast<u8>(std::clamp(b / a, 0.0, 255.0));
++      }
++      else
++      {
++        o[0] = o[1] = o[2] = 0;
++      }
++      o[3] = static_cast<u8>(std::clamp(a / count * 255.0 + 0.5, 0.0, 255.0));
++    }
++  }
++  *data = std::move(out);
++  *width = new_w;
++  *height = new_h;
++}
++
++double NowSeconds()
++{
++  using namespace std::chrono;
++  return duration<double>(steady_clock::now().time_since_epoch()).count();
++}
++
++// ---------------------------------------------------------------------------------------------
++// Sound: the preview's little synthesised effects, rendered into in-memory WAVs.
++
++enum class Sound
++{
++  Move,
++  Slot,
++  Place,
++  Remove,
++  Open,
++  Close,
++  Count
++};
++
++namespace Synth
++{
++constexpr int RATE = 44100;
++using Samples = std::vector<float>;
++
++enum class Wave
++{
++  Sine,
++  Triangle,
++};
++
++void Tone(Samples* s, double t, double f, double dur, Wave wave, double gain, double f2 = 0.0)
++{
++  const size_t start = static_cast<size_t>(t * RATE);
++  const size_t len = static_cast<size_t>(dur * RATE);
++  if (s->size() < start + len)
++    s->resize(start + len, 0.0f);
++  constexpr double attack = 0.012;
++  double phase = 0.0;
++  for (size_t i = 0; i < len; ++i)
++  {
++    const double tau = static_cast<double>(i) / RATE;
++    const double freq = f2 > 0.0 ? f * std::pow(f2 / f, tau / dur) : f;
++    const double env = tau < attack ? 0.0001 * std::pow(gain / 0.0001, tau / attack) :
++                                      gain * std::pow(0.0001 / gain, (tau - attack) / (dur - attack));
++    double w = 0.0;
++    if (wave == Wave::Sine)
++      w = std::sin(2.0 * 3.14159265358979 * phase);
++    else
++      w = phase < 0.25 ? 4.0 * phase : (phase < 0.75 ? 2.0 - 4.0 * phase : 4.0 * phase - 4.0);
++    (*s)[start + i] += static_cast<float>(w * env);
++    phase += freq / RATE;
++    phase -= std::floor(phase);
++  }
++}
++
++// Band-passed noise sweeping from `from` Hz to `to` Hz.
++void Whoosh(Samples* s, double t, double dur, double from, double to, double gain, u32 seed)
++{
++  const size_t start = static_cast<size_t>(t * RATE);
++  const size_t len = static_cast<size_t>(dur * RATE);
++  if (s->size() < start + len)
++    s->resize(start + len, 0.0f);
++  constexpr double q = 1.2;
++  double x1 = 0, x2 = 0, y1 = 0, y2 = 0;
++  u32 state = seed;
++  for (size_t i = 0; i < len; ++i)
++  {
++    state = state * 1664525u + 1013904223u;
++    const double x = static_cast<double>(state >> 8) / static_cast<double>(1u << 24) * 2.0 - 1.0;
++    const double tau = static_cast<double>(i) / RATE;
++    const double fc = from * std::pow(to / from, tau / dur);
++    const double w0 = 2.0 * 3.14159265358979 * fc / RATE;
++    const double alpha = std::sin(w0) / (2.0 * q);
++    const double a0 = 1.0 + alpha;
++    const double y = (alpha * x - alpha * x2 + 2.0 * std::cos(w0) * y1 - (1.0 - alpha) * y2) / a0;
++    x2 = x1;
++    x1 = x;
++    y2 = y1;
++    y1 = y;
++    const double peak = dur * 0.3;
++    const double env = tau < peak ? 0.0001 * std::pow(gain / 0.0001, tau / peak) :
++                                    gain * std::pow(0.0001 / gain, (tau - peak) / (dur - peak));
++    (*s)[start + i] += static_cast<float>(y * env);
++  }
++}
++
++Samples Render(Sound sound)
++{
++  Samples s;
++  switch (sound)
++  {
++  case Sound::Move:
++    Tone(&s, 0.0, 1400, 0.045, Wave::Sine, 0.012, 1500);
++    break;
++  case Sound::Slot:
++    Whoosh(&s, 0.0, 0.22, 700, 2600, 0.12, 11);
++    Tone(&s, 0.05, 988, 0.12, Wave::Triangle, 0.05);
++    Tone(&s, 0.11, 1318, 0.16, Wave::Triangle, 0.05);
++    break;
++  case Sound::Place:
++  {
++    Tone(&s, 0.0, 110, 0.35, Wave::Sine, 0.18, 55);
++    const double notes[] = {523, 659, 784, 1047, 1319};
++    for (int i = 0; i < 5; ++i)
++      Tone(&s, 0.04 + i * 0.055, notes[i], 0.32, Wave::Triangle, 0.06);
++    for (int i = 0; i < 8; ++i)
++      Tone(&s, 0.3 + i * 0.035, 2093 + (i % 2) * 400, 0.08, Wave::Sine, 0.025);
++    Whoosh(&s, 0.02, 0.5, 400, 4000, 0.08, 23);
++    break;
++  }
++  case Sound::Remove:
++  {
++    const double notes[] = {784, 622, 523, 392};
++    for (int i = 0; i < 4; ++i)
++      Tone(&s, i * 0.06, notes[i], 0.22, Wave::Triangle, 0.06);
++    Whoosh(&s, 0.0, 0.35, 3000, 500, 0.07, 37);
++    break;
++  }
++  case Sound::Open:
++    Whoosh(&s, 0.0, 0.45, 300, 3500, 0.1, 41);
++    for (const double f : {392.0, 523.0, 659.0, 784.0})
++      Tone(&s, 0.12, f, 0.6, Wave::Sine, 0.04);
++    Tone(&s, 0.0, 180, 0.5, Wave::Sine, 0.1, 360);
++    break;
++  case Sound::Close:
++    Whoosh(&s, 0.0, 0.35, 3000, 300, 0.09, 53);
++    Tone(&s, 0.0, 523, 0.3, Wave::Sine, 0.06, 196);
++    break;
++  default:
++    break;
++  }
++  for (float& v : s)
++    v *= 0.55f;  // the preview's master volume
++  return s;
++}
++
++std::vector<u8> ToWav(const Samples& s, float volume)
++{
++  const u32 data_bytes = static_cast<u32>(s.size() * 2);
++  std::vector<u8> wav(44 + data_bytes);
++  const auto put32 = [&](size_t at, u32 v) { std::memcpy(wav.data() + at, &v, 4); };
++  const auto put16 = [&](size_t at, u16 v) { std::memcpy(wav.data() + at, &v, 2); };
++  std::memcpy(wav.data(), "RIFF", 4);
++  put32(4, 36 + data_bytes);
++  std::memcpy(wav.data() + 8, "WAVEfmt ", 8);
++  put32(16, 16);
++  put16(20, 1);  // PCM
++  put16(22, 1);  // mono
++  put32(24, RATE);
++  put32(28, RATE * 2);
++  put16(32, 2);
++  put16(34, 16);
++  std::memcpy(wav.data() + 36, "data", 4);
++  put32(40, data_bytes);
++  for (size_t i = 0; i < s.size(); ++i)
++  {
++    const float v = std::clamp(s[i] * volume, -1.0f, 1.0f);
++    put16(44 + i * 2, static_cast<u16>(static_cast<s16>(v * 32767.0f)));
++  }
++  return wav;
++}
++}  // namespace Synth
++
++void PlaySoundEffect(Sound sound)
++{
++#ifdef _WIN32
++  struct Bank
++  {
++    std::mutex mutex;
++    std::array<Synth::Samples, static_cast<size_t>(Sound::Count)> samples;
++    std::array<std::vector<u8>, static_cast<size_t>(Sound::Count)> wavs;
++    std::array<int, static_cast<size_t>(Sound::Count)> wav_volume{};
++  };
++  static Bank bank;
++
++  const int volume =
++      Config::Get(Config::MAIN_AUDIO_MUTED) ? 0 :
++                                              std::clamp(Config::Get(Config::MAIN_AUDIO_VOLUME), 0, 100);
++  if (volume == 0)
++    return;
++
++  const size_t i = static_cast<size_t>(sound);
++  std::lock_guard lk(bank.mutex);
++  if (bank.samples[i].empty())
++    bank.samples[i] = Synth::Render(sound);
++  if (bank.wavs[i].empty() || bank.wav_volume[i] != volume)
++  {
++    // The buffer may be the one playing right now: stop before replacing it.
++    PlaySoundW(nullptr, nullptr, 0);
++    bank.wavs[i] = Synth::ToWav(bank.samples[i], static_cast<float>(volume) / 100.0f);
++    bank.wav_volume[i] = volume;
++  }
++  PlaySoundW(reinterpret_cast<LPCWSTR>(bank.wavs[i].data()), nullptr,
++             SND_MEMORY | SND_ASYNC | SND_NODEFAULT);
++#else
++  static_cast<void>(sound);
++#endif
++}
 +
 +const char* CategoryTitle(Category category)
 +{
@@ -1245,51 +2364,6 @@ index 0000000..bef52f4
 +{
 +  return category < Category::Sidekick;
 +}
-+
-+std::string Initials(const std::string& name)
-+{
-+  std::string result;
-+  bool word_start = true;
-+  for (const char c : name)
-+  {
-+    const bool alnum = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9');
-+    if (alnum && word_start)
-+    {
-+      result += c;
-+      if (result.size() == 2)
-+        break;
-+    }
-+    word_start = !alnum;
-+  }
-+  if (result.size() == 1 && name.size() > 1)
-+    result += name[1];
-+  return result;
-+}
-+
-+// Nearest-neighbour shrink so huge photos don't become huge textures.
-+void ShrinkRGBA(Common::UniqueBuffer<u8>* data, u32* width, u32* height)
-+{
-+  const u32 largest = std::max(*width, *height);
-+  if (largest <= MAX_PORTRAIT_SIZE)
-+    return;
-+
-+  const u32 new_w = std::max(1u, *width * MAX_PORTRAIT_SIZE / largest);
-+  const u32 new_h = std::max(1u, *height * MAX_PORTRAIT_SIZE / largest);
-+  Common::UniqueBuffer<u8> out(size_t{new_w} * new_h * 4);
-+  for (u32 y = 0; y < new_h; ++y)
-+  {
-+    const u32 src_y = y * *height / new_h;
-+    for (u32 x = 0; x < new_w; ++x)
-+    {
-+      const u32 src_x = x * *width / new_w;
-+      std::copy_n(data->data() + (size_t{src_y} * *width + src_x) * 4, 4,
-+                  out.data() + (size_t{y} * new_w + x) * 4);
-+    }
-+  }
-+  *data = std::move(out);
-+  *width = new_w;
-+  *height = new_h;
-+}
 +}  // namespace
 +
 +SkylanderQuickMenu& SkylanderQuickMenu::GetInstance()
@@ -1310,16 +2384,29 @@ index 0000000..bef52f4
 +
 +void SkylanderQuickMenu::Open()
 +{
-+  std::lock_guard lk(m_mutex);
-+  RebuildLayout(false);
-+  PlaceCursorOnPath(m_slots[m_selected_slot].path);
-+  m_place_cursor_pending = true;
-+  m_open.store(true, std::memory_order_relaxed);
++  {
++    std::lock_guard lk(m_mutex);
++    RebuildLayout(false);
++    PlaceCursorOnPath(m_slots[m_selected_slot].path);
++    m_place_cursor_pending = true;
++    m_snap_scroll = true;
++    m_silent_close = false;
++    m_open_time = NowSeconds();
++    m_open.store(true, std::memory_order_relaxed);
++  }
++  PlaySoundEffect(Sound::Open);
 +}
 +
 +void SkylanderQuickMenu::Close()
 +{
-+  m_open.store(false, std::memory_order_relaxed);
++  bool silent = false;
++  {
++    std::lock_guard lk(m_mutex);
++    silent = m_silent_close;
++    m_silent_close = false;
++  }
++  if (m_open.exchange(false, std::memory_order_relaxed) && !silent)
++    PlaySoundEffect(Sound::Close);
 +}
 +
 +void SkylanderQuickMenu::SetEntries(std::vector<Entry> entries)
@@ -1343,6 +2430,69 @@ index 0000000..bef52f4
 +  m_slots[slot] = {std::move(name), std::move(path)};
 +}
 +
++const SkylanderQuickMenu::Entry* SkylanderQuickMenu::FindEntry(const std::string& path) const
++{
++  if (path.empty())
++    return nullptr;
++  for (const Entry& entry : m_entries)
++  {
++    if (entry.path == path)
++      return &entry;
++  }
++  return nullptr;
++}
++
++void SkylanderQuickMenu::SetToast(std::string text, const std::string& path)
++{
++  m_toast = {};
++  m_toast.text = std::move(text);
++  if (const Entry* entry = FindEntry(path))
++  {
++    m_toast.name = entry->name;
++    m_toast.image_path = entry->image_path;
++    m_toast.category = entry->category;
++    m_toast.color = entry->color;
++  }
++  m_toast.start = NowSeconds();
++}
++
++static std::string NameFromPath(const std::string& path)
++{
++  std::string name = path;
++  if (const size_t slash = name.find_last_of("/\\"); slash != std::string::npos)
++    name.erase(0, slash + 1);
++  if (const size_t dot = name.find_last_of('.'); dot != std::string::npos && dot > 0)
++    name.erase(dot);
++  return name;
++}
++
++void SkylanderQuickMenu::ShowPlacedToast(int slot, const std::string& path, bool created,
++                                         bool from_series1)
++{
++  std::lock_guard lk(m_mutex);
++  const Entry* entry = FindEntry(path);
++  const std::string name = entry ? entry->name : NameFromPath(path);
++  std::string text;
++  if (created)
++    text = from_series1 ? fmt::format("Created {} from Series 1!", name) :
++                          fmt::format("Created {}!", name);
++  else
++    text = fmt::format("{} joins Slot {}!", name, slot + 1);
++  SetToast(std::move(text), path);
++  if (m_toast.name.empty())
++    m_toast.name = name;
++}
++
++void SkylanderQuickMenu::ShowRemovedToast(const std::string& path)
++{
++  std::lock_guard lk(m_mutex);
++  const Entry* entry = FindEntry(path);
++  const std::string name = entry ? entry->name : NameFromPath(path);
++  SetToast(fmt::format("{} returns to the shelf", name), path);
++  if (m_toast.name.empty())
++    m_toast.name = name;
++}
++
 +void SkylanderQuickMenu::RebuildLayout(bool keep_cursor_entry)
 +{
 +  std::string keep_path;
@@ -1353,13 +2503,15 @@ index 0000000..bef52f4
 +  }
 +
 +  m_rows.clear();
-+  m_section_titles.clear();
++  m_sections.clear();
++  ++m_layout_generation;
 +
-+  const auto add_section = [this](const char* title, const std::vector<int>& indices) {
++  const auto add_section = [this](const char* title, Category category, bool recent,
++                                  const std::vector<int>& indices) {
 +    if (indices.empty())
 +      return;
-+    const int section = static_cast<int>(m_section_titles.size());
-+    m_section_titles.emplace_back(title);
++    const int section = static_cast<int>(m_sections.size());
++    m_sections.push_back({title, category, recent});
 +    for (size_t i = 0; i < indices.size(); i += COLUMNS)
 +    {
 +      Row row;
@@ -1384,9 +2536,8 @@ index 0000000..bef52f4
 +
 +  if (m_selected_slot == ITEM_SLOT)
 +  {
-+    add_section(CategoryTitle(Category::Item), indices_in(Category::Item));
-+    add_section(CategoryTitle(Category::Sidekick), indices_in(Category::Sidekick));
-+    add_section(CategoryTitle(Category::Trap), indices_in(Category::Trap));
++    for (const Category category : {Category::Item, Category::Sidekick, Category::Trap})
++      add_section(CategoryTitle(category), category, false, indices_in(category));
 +  }
 +  else
 +  {
@@ -1413,13 +2564,13 @@ index 0000000..bef52f4
 +    });
 +    if (recent.size() > MAX_RECENT)
 +      recent.resize(MAX_RECENT);
-+    add_section("Recent", recent);
++    add_section("Recent", Category::Other, true, recent);
 +
 +    for (int c = 0; c < static_cast<int>(Category::Count); ++c)
 +    {
 +      const auto category = static_cast<Category>(c);
 +      if (IsCharacterCategory(category))
-+        add_section(CategoryTitle(category), indices_in(category));
++        add_section(CategoryTitle(category), category, false, indices_in(category));
 +    }
 +  }
 +
@@ -1428,6 +2579,7 @@ index 0000000..bef52f4
 +  if (!keep_path.empty())
 +    PlaceCursorOnPath(keep_path);
 +  m_scroll_to_cursor = true;
++  m_snap_scroll = true;
 +}
 +
 +void SkylanderQuickMenu::PlaceCursorOnPath(const std::string& path)
@@ -1465,80 +2617,100 @@ index 0000000..bef52f4
 +
 +void SkylanderQuickMenu::MoveCursor(int dx, int dy)
 +{
-+  std::lock_guard lk(m_mutex);
-+  const int row_count = static_cast<int>(m_rows.size());
-+  if (row_count == 0)
-+    return;
-+
-+  if (dy != 0)
++  bool moved = false;
 +  {
-+    m_cursor_row = ((m_cursor_row + dy) % row_count + row_count) % row_count;
-+    m_cursor_col =
-+        std::min(m_cursor_col, static_cast<int>(m_rows[m_cursor_row].entries.size()) - 1);
-+  }
++    std::lock_guard lk(m_mutex);
++    const int row_count = static_cast<int>(m_rows.size());
++    if (row_count == 0)
++      return;
++    const int old_row = m_cursor_row;
++    const int old_col = m_cursor_col;
 +
-+  if (dx != 0)
-+  {
-+    m_cursor_col += dx;
-+    if (m_cursor_col >= static_cast<int>(m_rows[m_cursor_row].entries.size()))
++    if (dy != 0)
 +    {
-+      m_cursor_row = (m_cursor_row + 1) % row_count;
-+      m_cursor_col = 0;
++      m_cursor_row = ((m_cursor_row + dy) % row_count + row_count) % row_count;
++      m_cursor_col =
++          std::min(m_cursor_col, static_cast<int>(m_rows[m_cursor_row].entries.size()) - 1);
 +    }
-+    else if (m_cursor_col < 0)
-+    {
-+      m_cursor_row = (m_cursor_row - 1 + row_count) % row_count;
-+      m_cursor_col = static_cast<int>(m_rows[m_cursor_row].entries.size()) - 1;
-+    }
-+  }
 +
-+  m_scroll_to_cursor = true;
++    if (dx != 0)
++    {
++      m_cursor_col += dx;
++      if (m_cursor_col >= static_cast<int>(m_rows[m_cursor_row].entries.size()))
++      {
++        m_cursor_row = (m_cursor_row + 1) % row_count;
++        m_cursor_col = 0;
++      }
++      else if (m_cursor_col < 0)
++      {
++        m_cursor_row = (m_cursor_row - 1 + row_count) % row_count;
++        m_cursor_col = static_cast<int>(m_rows[m_cursor_row].entries.size()) - 1;
++      }
++    }
++
++    m_scroll_to_cursor = true;
++    moved = m_cursor_row != old_row || m_cursor_col != old_col;
++  }
++  if (moved)
++    PlaySoundEffect(Sound::Move);
 +}
 +
 +void SkylanderQuickMenu::SwitchSlot(int delta)
 +{
-+  std::lock_guard lk(m_mutex);
-+  const int slot = ((m_selected_slot + delta) % NUM_SLOTS + NUM_SLOTS) % NUM_SLOTS;
-+  const bool was_items = m_selected_slot == ITEM_SLOT;
-+  m_selected_slot = slot;
-+  const bool is_items = slot == ITEM_SLOT;
-+
-+  if (was_items != is_items)
 +  {
-+    // Different list: start on whatever is in the newly selected slot.
-+    RebuildLayout(false);
-+    PlaceCursorOnPath(m_slots[slot].path);
++    std::lock_guard lk(m_mutex);
++    const int slot = ((m_selected_slot + delta) % NUM_SLOTS + NUM_SLOTS) % NUM_SLOTS;
++    const bool was_items = m_selected_slot == ITEM_SLOT;
++    m_selected_slot = slot;
++    const bool is_items = slot == ITEM_SLOT;
++
++    if (was_items != is_items)
++    {
++      // Different list: start on whatever is in the newly selected slot.
++      RebuildLayout(false);
++      PlaceCursorOnPath(m_slots[slot].path);
++    }
 +  }
++  PlaySoundEffect(Sound::Slot);
 +}
 +
 +SkylanderQuickMenu::Action SkylanderQuickMenu::Confirm()
 +{
-+  std::lock_guard lk(m_mutex);
 +  Action action;
-+  action.slot = m_selected_slot;
++  {
++    std::lock_guard lk(m_mutex);
++    action.slot = m_selected_slot;
 +
-+  const int index = CursorEntry();
-+  if (index < 0)
-+    return action;
++    const int index = CursorEntry();
++    if (index < 0)
++      return action;
 +
-+  const Entry& entry = m_entries[index];
-+  if (entry.path == m_slots[m_selected_slot].path)
-+    return action;  // Already sitting in this slot.
-+  if ((m_selected_slot == ITEM_SLOT) == IsCharacterCategory(entry.category))
-+    return action;
++    const Entry& entry = m_entries[index];
++    if (entry.path == m_slots[m_selected_slot].path)
++      return action;  // Already sitting in this slot.
++    if ((m_selected_slot == ITEM_SLOT) == IsCharacterCategory(entry.category))
++      return action;
 +
-+  action.type = ActionType::Place;
-+  action.path = entry.path;
++    action.type = ActionType::Place;
++    action.path = entry.path;
++    m_silent_close = true;
++  }
++  PlaySoundEffect(Sound::Place);
 +  return action;
 +}
 +
 +SkylanderQuickMenu::Action SkylanderQuickMenu::RemoveFromSlot()
 +{
-+  std::lock_guard lk(m_mutex);
 +  Action action;
-+  action.slot = m_selected_slot;
-+  if (!m_slots[m_selected_slot].path.empty() || !m_slots[m_selected_slot].name.empty())
++  {
++    std::lock_guard lk(m_mutex);
++    action.slot = m_selected_slot;
++    if (m_slots[m_selected_slot].path.empty() && m_slots[m_selected_slot].name.empty())
++      return action;
 +    action.type = ActionType::Remove;
++    m_silent_close = true;
++  }
++  PlaySoundEffect(Sound::Remove);
 +  return action;
 +}
 +
@@ -1582,244 +2754,719 @@ index 0000000..bef52f4
 +{
 +  std::lock_guard lk(m_mutex);
 +  m_textures.clear();
++  // The fonts belong to the ImGui context that is about to be destroyed.
++  m_font_context = nullptr;
++  m_fonts = {};
++}
++
++void SkylanderQuickMenu::LoadFonts()
++{
++  ImGuiContext* const context = ImGui::GetCurrentContext();
++  if (context == m_font_context)
++    return;
++  m_font_context = context;
++  m_fonts = {};
++
++  ImFontAtlas* const atlas = ImGui::GetIO().Fonts;
++  const std::string dir = File::GetSysDirectory() + DIR_SEP + RESOURCES_DIR + DIR_SEP;
++  const auto load = [&](const char* file) -> ImFont* {
++    const std::string path = dir + file;
++    if (!File::Exists(path))
++      return nullptr;
++    ImFontConfig config;
++    config.Flags |= ImFontFlags_NoLoadError;
++    return atlas->AddFontFromFileTTF(path.c_str(), 0.0f, &config);
++  };
++  m_fonts.title = load("SkylanderMenu-Title.ttf");
++  m_fonts.body = load("SkylanderMenu-Body.ttf");
++  m_fonts.bold = load("SkylanderMenu-Bold.ttf");
 +}
 +
 +void SkylanderQuickMenu::Display()
 +{
-+  if (!IsOpen())
-+    return;
-+
 +  std::lock_guard lk(m_mutex);
-+
-+  const ImGuiStyle& style = ImGui::GetStyle();
-+  const ImVec2 display = ImGui::GetIO().DisplaySize;
-+  const float global_scale = std::max(style.FontScaleMain * style.FontScaleDpi, 0.01f);
-+  // Aim for roughly 1/36th of the screen height per line of text, never smaller than the OSD.
-+  const float font_base = std::max(style.FontSizeBase, display.y / 36.0f / global_scale);
-+  ImGui::PushFont(nullptr, font_base);
-+
-+  const float font = ImGui::GetFontSize();
-+  const float small_font = font * 0.72f;
-+  const float pad = font * 0.6f;
-+  const float gap = font * 0.35f;
-+  const float width = std::min(display.x * 0.92f, font * 26.0f);
-+  const float card_w = (width - gap * (COLUMNS - 1)) / COLUMNS;
-+  const float card_h = card_w + small_font * 1.5f;
-+  int loads_left = TEXTURE_LOADS_PER_FRAME;
-+
-+  ImGui::SetNextWindowPos(ImVec2(display.x * 0.5f, display.y * 0.5f), ImGuiCond_Always,
-+                          ImVec2(0.5f, 0.5f));
-+  ImGui::SetNextWindowBgAlpha(0.94f);
-+  ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(pad, pad));
-+  ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, font * 0.5f);
-+  ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(gap, gap));
-+  ImGui::PushStyleColor(ImGuiCol_WindowBg, IM_COL32(18, 18, 28, 255));
-+  ImGui::PushStyleColor(ImGuiCol_Border, COLOR_ACCENT);
-+
-+  constexpr ImGuiWindowFlags window_flags =
-+      ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove |
-+      ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoNav |
-+      ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoFocusOnAppearing |
-+      ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoScrollbar;
-+
-+  if (ImGui::Begin("Skylanders Quick Menu", nullptr, window_flags))
++  const bool open = IsOpen();
++  const double now = NowSeconds();
++  const bool toast = m_toast.start >= 0.0 && now - m_toast.start < TOAST_TIME;
++  if (!open && !toast)
 +  {
-+    ImDrawList* draw = ImGui::GetWindowDrawList();
++    m_last_frame = 0.0;
++    return;
++  }
 +
-+    // Title
++  const float dt = m_last_frame > 0.0 ? static_cast<float>(std::clamp(now - m_last_frame, 0.0, 0.1)) : 0.0f;
++  m_last_frame = now;
++
++  LoadFonts();
++  int loads_left = TEXTURE_LOADS_PER_FRAME;
++  if (open)
++    DrawMenu(now, dt, &loads_left);
++  if (toast)
++    DrawToast(now, &loads_left);
++}
++
++void SkylanderQuickMenu::DrawMenu(double now, float dt, int* loads_left)
++{
++  ImDrawList* const dl = ImGui::GetForegroundDrawList();
++  const ImVec2 display = ImGui::GetIO().DisplaySize;
++  const float u0 = std::min(display.x / REF_W, display.y / REF_H);
++  const ImVec2 ref0((display.x - REF_W * u0) * 0.5f, (display.y - REF_H * u0) * 0.5f);
++  std::vector<ImVec2> pts;
++
++  const FontRef title_font{m_fonts.title, m_fonts.title ? K_TITLE : 1.0f};
++  const FontRef body_font{m_fonts.body, m_fonts.body ? K_BODY : 1.0f};
++  const FontRef bold_font{m_fonts.bold ? m_fonts.bold : m_fonts.body,
++                          (m_fonts.bold || m_fonts.body) ? K_BODY : 1.0f};
++
++  // Opening pop: scale .88 -> 1 with a little overshoot, sliding up and fading in.
++  const float since_open = static_cast<float>(now - m_open_time);
++  const float open_e = CubicBezier(0.2f, 1.45f, 0.4f, 1.0f, since_open / 0.5f);
++  const float panel_scale = 0.88f + 0.12f * open_e;
++  const float panel_dy = 24.0f * (1.0f - open_e);
++  const float panel_alpha = std::clamp(open_e, 0.0f, 1.0f);
++
++  // Dim the game behind the menu.
++  {
++    const float a = std::clamp(since_open / 0.25f, 0.0f, 1.0f);
++    dl->AddRectFilledMultiColor(ImVec2(0, 0), display, ToU32(Hex(0x0b0820, 0.62f * a)),
++                                ToU32(Hex(0x0b0820, 0.62f * a)), ToU32(Hex(0x24164a, 0.66f * a)),
++                                ToU32(Hex(0x24164a, 0.66f * a)));
++  }
++
++  Painter pt;
++  pt.dl = dl;
++  pt.u = u0 * panel_scale;
++  pt.alpha = panel_alpha;
++  pt.origin = ImVec2(ref0.x + PANEL_CX * u0 - PANEL_W * 0.5f * pt.u,
++                     ref0.y + (PANEL_CY + panel_dy) * u0 - PANEL_H * 0.5f * pt.u);
++
++  // ---- Panel ----
++  SoftShadow(pt, 0, 0, PANEL_W, PANEL_H, 30, 80, 0, 0, 30, Hex(0x000000, 0.6f));
++  dl->AddRectFilled(pt.P(-2, -2), pt.P(PANEL_W + 2, PANEL_H + 2), pt.C(Hex(0x120a24)), pt.S(32));
++  {
++    RoundRectPoints(&pts, pt.P(0, 0), pt.P(PANEL_W, PANEL_H), pt.S(30));
++    const float y0 = pt.P(0, 0).y, y1 = pt.P(0, PANEL_H).y;
++    const Stop stops[] = {{0.0f, Hex(0x2c1a4d)}, {1.0f, Hex(0x1b1033)}};
++    FillShaded(dl, pts, pt.P(PANEL_W * 0.5f, PANEL_H * 0.5f),
++               [&](ImVec2 p) { return pt.C(Eval(stops, (p.y - y0) / (y1 - y0))); });
++  }
++  dl->AddRect(pt.P(10, 10), pt.P(PANEL_W - 10, PANEL_H - 10), pt.C(Hex(0x6b4a1c)), pt.S(20), 0,
++              pt.S(2));
++  dl->AddRect(pt.P(6, 6), pt.P(PANEL_W - 6, PANEL_H - 6), pt.C(Hex(0x3b2163)), pt.S(24), 0,
++              pt.S(6));
++  dl->AddRect(pt.P(1.5f, 1.5f), pt.P(PANEL_W - 1.5f, PANEL_H - 1.5f), pt.C(Hex(0xe8b84a)),
++              pt.S(28.5f), 0, pt.S(3));
++
++  // Corner gems.
++  for (const ImVec2 c : {ImVec2(28, 28), ImVec2(PANEL_W - 28, 28), ImVec2(28, PANEL_H - 28),
++                         ImVec2(PANEL_W - 28, PANEL_H - 28)})
++  {
++    SoftGlowCircle(pt, c.x, c.y, 7, 10, Hex(0xffb03b, 0.7f));
++    dl->AddQuadFilled(pt.P(c.x, c.y - 9.9f), pt.P(c.x + 9.9f, c.y), pt.P(c.x, c.y + 9.9f),
++                      pt.P(c.x - 9.9f, c.y), pt.C(Hex(0xffd36b)));
++  }
++
++  // ---- Portal (left column) ----
++  const SlotContents& current = m_slots[m_selected_slot];
++  const Entry* current_entry = FindEntry(current.path);
++  const bool has_current = !current.name.empty() || !current.path.empty();
++  const RGBA portal_color =
++      current_entry ? CategoryColor(current_entry->category, current_entry->color) :
++                      Hex(0x6b4fb0);
++  {
++    constexpr float cx = 182.0f, cy = 162.0f;
++    const float t = static_cast<float>(now - m_open_time);
++
++    // Pulsing glow.
 +    {
-+      const char* title = "PORTAL OF POWER";
-+      ImGui::SetCursorPosX((width + pad * 2.0f - ImGui::CalcTextSize(title).x) * 0.5f);
-+      ImGui::PushStyleColor(ImGuiCol_Text, COLOR_TITLE);
-+      ImGui::TextUnformatted(title);
-+      ImGui::PopStyleColor();
++      const float ph = std::fmod(t, 2.6f) / 2.6f;
++      const float k = EaseInOut(ph < 0.5f ? ph * 2.0f : 2.0f - ph * 2.0f);
++      const float glow_a = 1.0f - 0.35f * k;
++      const float glow_r = 92.0f * (1.0f - 0.03f * k);
++      CirclePoints(&pts, pt.P(cx, cy), pt.S(glow_r));
++      const ImVec2 c = pt.P(cx, cy);
++      const float rr = pt.S(glow_r);
++      FillShaded(dl, pts, c, [&](ImVec2 p) {
++        const ImVec2 d = p - c;
++        const float f = 1.0f - std::min(1.0f, std::sqrt(Dot(d, d)) / rr);
++        return pt.C(WithAlpha(portal_color, 0.8f * f * glow_a));
++      });
 +    }
 +
-+    // Slot tabs
++    // Outer ring: gold dashes plus a thin purple circle, slowly turning.
 +    {
-+      constexpr int count = NUM_SLOTS;
-+      const float slot_w =
-+          (width - gap * static_cast<float>(count - 1)) / static_cast<float>(count);
-+      const float slot_h = font * 2.5f;
-+      const ImVec2 origin = ImGui::GetCursorScreenPos();
-+      for (int v = 0; v < count; ++v)
++      const float rot = std::fmod(t, 26.0f) / 26.0f * 2.0f * PI;
++      constexpr float r = 108.0f;
++      const float circumference = 2.0f * PI * r;
++      const ImU32 gold = pt.C(Hex(0xe8b84a));
++      for (float s = 0.0f; s < circumference; s += 14.0f)
 +      {
-+        const int slot = v;
-+        const bool selected = slot == m_selected_slot;
-+        const ImVec2 p0(origin.x + static_cast<float>(v) * (slot_w + gap), origin.y);
-+        const ImVec2 p1(p0.x + slot_w, p0.y + slot_h);
-+        draw->AddRectFilled(p0, p1, selected ? COLOR_SLOT_SELECTED_BG : COLOR_SLOT_BG,
-+                            font * 0.3f);
-+        if (selected)
-+          draw->AddRect(p0, p1, COLOR_ACCENT, font * 0.3f, 0, std::max(2.0f, font * 0.1f));
-+
-+        const std::string label =
-+            fmt::format("Slot {}{}", slot + 1, slot == ITEM_SLOT ? " - Items" : "");
-+        draw->AddText(nullptr, small_font, ImVec2(p0.x + pad * 0.6f, p0.y + font * 0.25f),
-+                      selected ? COLOR_ACCENT : COLOR_DIM, label.c_str());
-+
-+        const bool empty = m_slots[slot].name.empty();
-+        ImGui::PushClipRect(p0, p1, true);
-+        draw->AddText(ImVec2(p0.x + pad * 0.6f, p0.y + font * 1.2f),
-+                      empty ? COLOR_DIM : COLOR_TEXT, empty ? "Empty" : m_slots[slot].name.c_str());
-+        ImGui::PopClipRect();
++        const float a0 = rot + s / r;
++        const float a1 = rot + std::min(s + 4.0f, circumference) / r;
++        const ImVec2 p0 = pt.P(cx + r * std::cos(a0), cy + r * std::sin(a0));
++        const ImVec2 p1 = pt.P(cx + r * std::cos(a1), cy + r * std::sin(a1));
++        dl->AddLine(p0, p1, gold, pt.S(3));
++        dl->AddCircleFilled(p0, pt.S(1.5f), gold, 8);
++        dl->AddCircleFilled(p1, pt.S(1.5f), gold, 8);
 +      }
-+      ImGui::Dummy(ImVec2(width, slot_h));
++      dl->AddCircle(pt.P(cx, cy), pt.S(98), pt.C(Hex(0x7d5cc4)), 0, pt.S(2));
 +    }
 +
-+    // Grid
++    // Inner ring: long dashes in the element colour, turning the other way.
 +    {
-+      float content_h = 0.0f;
-+      for (const Row& row : m_rows)
-+        content_h += card_h + gap + (row.first_in_section ? small_font + gap : 0.0f);
-+      const float grid_h = std::max(card_h, std::min(content_h, display.y * 0.6f));
-+
-+      ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(0, 0));
-+      if (ImGui::BeginChild("figures", ImVec2(width, grid_h), ImGuiChildFlags_None,
-+                            ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoNav |
-+                                ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoBackground))
++      const float rot = -std::fmod(t, 15.0f) / 15.0f * 2.0f * PI;
++      constexpr float r = 84.0f;
++      const float circumference = 2.0f * PI * r;
++      const ImU32 col = pt.C(portal_color, 0.9f);
++      for (float s = 0.0f; s < circumference; s += 56.0f)
 +      {
-+        ImDrawList* grid_draw = ImGui::GetWindowDrawList();
-+        const float clip_top = ImGui::GetWindowPos().y;
-+        const float clip_bottom = clip_top + grid_h;
-+
-+        for (int r = 0; r < static_cast<int>(m_rows.size()); ++r)
-+        {
-+          const Row& row = m_rows[r];
-+          if (row.first_in_section)
-+          {
-+            const ImVec2 hp = ImGui::GetCursorScreenPos();
-+            grid_draw->AddText(nullptr, small_font, ImVec2(hp.x, hp.y + gap * 0.5f), COLOR_DIM,
-+                               m_section_titles[row.section].c_str());
-+            ImGui::Dummy(ImVec2(width, small_font + gap));
-+          }
-+
-+          const ImVec2 row_pos = ImGui::GetCursorScreenPos();
-+          if (r == m_cursor_row && m_scroll_to_cursor)
-+          {
-+            ImGui::SetScrollHereY(0.5f);
-+            m_scroll_to_cursor = false;
-+          }
-+
-+          // Skip drawing (and texture loading) for rows that are scrolled out of view.
-+          const bool visible = row_pos.y + card_h >= clip_top && row_pos.y <= clip_bottom;
-+          for (int c = 0; visible && c < static_cast<int>(row.entries.size()); ++c)
-+          {
-+            const Entry& entry = m_entries[row.entries[c]];
-+            const bool selected = r == m_cursor_row && c == m_cursor_col;
-+            const ImVec2 p0(row_pos.x + static_cast<float>(c) * (card_w + gap), row_pos.y);
-+            const ImVec2 p1(p0.x + card_w, p0.y + card_h);
-+            const float rounding = font * 0.3f;
-+
-+            grid_draw->AddRectFilled(p0, p1, selected ? COLOR_CARD_SELECTED_BG : COLOR_CARD_BG,
-+                                     rounding);
-+
-+            // Portrait square: element color, with the cut-out photo or initials on top.
-+            const float inset = card_w * 0.06f;
-+            const ImVec2 s0(p0.x + inset, p0.y + inset);
-+            const ImVec2 s1(p1.x - inset, s0.y + card_w - inset * 2.0f);
-+            grid_draw->AddRectFilled(s0, s1, entry.color, rounding * 0.8f);
-+
-+            if (AbstractTexture* texture = GetTexture(entry.image_path, &loads_left))
-+            {
-+              const float box = s1.x - s0.x;
-+              const float tw = static_cast<float>(texture->GetWidth());
-+              const float th = static_cast<float>(texture->GetHeight());
-+              const float scale = box * 0.94f / std::max(tw, th);
-+              const ImVec2 size(tw * scale, th * scale);
-+              const ImVec2 i0(s0.x + (box - size.x) * 0.5f, s0.y + (box - size.y) * 0.5f);
-+              grid_draw->AddImage(*texture, i0, ImVec2(i0.x + size.x, i0.y + size.y));
-+            }
-+            else
-+            {
-+              const std::string initials = Initials(entry.name);
-+              const float big = card_w * 0.32f;
-+              const ImVec2 text_size =
-+                  ImGui::GetFont()->CalcTextSizeA(big, FLT_MAX, 0.0f, initials.c_str());
-+              grid_draw->AddText(nullptr, big,
-+                                 ImVec2((s0.x + s1.x - text_size.x) * 0.5f,
-+                                        (s0.y + s1.y - text_size.y) * 0.5f),
-+                                 IM_COL32(255, 255, 255, 230), initials.c_str());
-+            }
-+
-+            // Name
-+            ImGui::PushClipRect(ImVec2(p0.x + inset, p0.y), ImVec2(p1.x - inset, p1.y), true);
-+            const ImVec2 name_size =
-+                ImGui::GetFont()->CalcTextSizeA(small_font, FLT_MAX, 0.0f, entry.name.c_str());
-+            const float name_x = std::max(p0.x + inset, (p0.x + p1.x - name_size.x) * 0.5f);
-+            grid_draw->AddText(nullptr, small_font, ImVec2(name_x, s1.y + small_font * 0.2f),
-+                               selected ? IM_COL32_WHITE : COLOR_TEXT, entry.name.c_str());
-+            ImGui::PopClipRect();
-+
-+            // Tag: which slot it's in, otherwise NEW for figures without a file yet.
-+            std::string tag;
-+            bool tag_accent = true;
-+            for (int s = 0; s < NUM_SLOTS && tag.empty(); ++s)
-+            {
-+              if (!m_slots[s].path.empty() && m_slots[s].path == entry.path)
-+                tag = fmt::format("SLOT {}", s + 1);
-+            }
-+            if (tag.empty() && entry.is_new)
-+            {
-+              tag = "NEW";
-+              tag_accent = false;
-+            }
-+            if (!tag.empty())
-+            {
-+              const float tag_font = small_font * 0.85f;
-+              const ImVec2 ts =
-+                  ImGui::GetFont()->CalcTextSizeA(tag_font, FLT_MAX, 0.0f, tag.c_str());
-+              const ImVec2 t1(s1.x - inset * 0.5f, s0.y + inset * 0.5f + ts.y + tag_font * 0.2f);
-+              const ImVec2 t0(t1.x - ts.x - tag_font * 0.5f, s0.y + inset * 0.5f);
-+              grid_draw->AddRectFilled(t0, t1, tag_accent ? COLOR_ACCENT : COLOR_TAG_BG,
-+                                       tag_font * 0.25f);
-+              grid_draw->AddText(nullptr, tag_font,
-+                                 ImVec2(t0.x + tag_font * 0.25f, t0.y + tag_font * 0.1f),
-+                                 tag_accent ? COLOR_ACCENT_DARK : COLOR_DIM, tag.c_str());
-+            }
-+
-+            if (selected)
-+              grid_draw->AddRect(p0, p1, COLOR_ACCENT, rounding, 0, std::max(2.0f, font * 0.1f));
-+          }
-+
-+          ImGui::Dummy(ImVec2(width, card_h + gap));
-+        }
-+
-+        if (m_rows.empty())
-+        {
-+          ImGui::PushStyleColor(ImGuiCol_Text, COLOR_DIM);
-+          ImGui::TextUnformatted(m_selected_slot == ITEM_SLOT ? "No items found." :
-+                                                                "No Skylanders found.");
-+          ImGui::PopStyleColor();
-+        }
++        const float a0 = rot + s / r;
++        const float a1 = rot + std::min(s + 38.0f, circumference) / r;
++        dl->PathClear();
++        dl->PathArcTo(pt.P(cx, cy), pt.S(r), a0, a1, 10);
++        dl->PathStroke(col, ImDrawFlags_None, pt.S(5));
++        dl->AddCircleFilled(pt.P(cx + r * std::cos(a0), cy + r * std::sin(a0)), pt.S(2.5f), col, 10);
++        dl->AddCircleFilled(pt.P(cx + r * std::cos(a1), cy + r * std::sin(a1)), pt.S(2.5f), col, 10);
 +      }
-+      ImGui::EndChild();
-+      ImGui::PopStyleVar();
 +    }
 +
-+    // Controls hint
++    // Centre disc.
++    SoftGlowCircle(pt, cx, cy, 60, 30, portal_color);
 +    {
-+      ImGui::PushStyleColor(ImGuiCol_Text, COLOR_DIM);
-+      ImGui::PushFont(nullptr, font_base * 0.7f);
-+      ImGui::TextUnformatted("D-pad/Stick: Move    L1/R1: Change slot    Cross: Place");
-+      ImGui::TextUnformatted("Triangle: Remove from slot    Circle/PS: Close");
-+      ImGui::PopFont();
-+      ImGui::PopStyleColor();
++      CirclePoints(&pts, pt.P(cx, cy), pt.S(60));
++      const ImVec2 gc = pt.P(cx, cy - 18);
++      const float gr = pt.S(98.4f);
++      const Stop stops[] = {{0.0f, portal_color}, {1.0f, Hex(0x241446)}};
++      FillShaded(dl, pts, gc, [&](ImVec2 p) {
++        const ImVec2 d = p - gc;
++        return pt.C(Eval(stops, std::sqrt(Dot(d, d)) / gr));
++      });
++      dl->AddCircle(pt.P(cx, cy), pt.S(58.5f), pt.C(Hex(0xffe29a)), 0, pt.S(3));
++    }
++
++    AbstractTexture* tex =
++        current_entry ? GetTexture(current_entry->image_path, loads_left) : nullptr;
++    if (tex)
++    {
++      const float tw = static_cast<float>(tex->GetWidth());
++      const float th = static_cast<float>(tex->GetHeight());
++      const float sc = 150.0f / std::max(tw, th);
++      const float w = tw * sc, h = th * sc;
++      const float x0 = cx - w * 0.5f, y0 = 70.0f + (150.0f - h) * 0.5f;
++      for (const ImVec2 o : {ImVec2(0, 8), ImVec2(-3, 8), ImVec2(3, 8), ImVec2(0, 5), ImVec2(0, 11)})
++      {
++        dl->AddImage(*tex, pt.P(x0 + o.x, y0 + o.y), pt.P(x0 + w + o.x, y0 + h + o.y),
++                     ImVec2(0, 0), ImVec2(1, 1), pt.C(Hex(0x0a0418, 0.17f)));
++      }
++      dl->AddImage(*tex, pt.P(x0, y0), pt.P(x0 + w, y0 + h), ImVec2(0, 0), ImVec2(1, 1),
++                   pt.C(Hex(0xffffff)));
++    }
++    else
++    {
++      const std::string ini = has_current ? Initials(current.name) : "?";
++      const float w = pt.S(TextWidth(title_font, 40, ini)) * 1.0f;
++      const float x = pt.P(cx, 0).x - w * 0.5f;
++      DrawTextAt(dl, title_font, pt.S(40), x, pt.P(0, cy - 20 + 3).y, pt.S(40),
++                 pt.C(Hex(0x000000, 0.35f)), ini);
++      DrawTextAt(dl, title_font, pt.S(40), x, pt.P(0, cy - 20).y, pt.S(40), pt.C(Hex(0xffffff)),
++                 ini);
 +    }
 +  }
-+  ImGui::End();
 +
-+  ImGui::PopStyleColor(2);
-+  ImGui::PopStyleVar(3);
-+  ImGui::PopFont();
++  // ---- Slot buttons ----
++  if (m_anim_slot != m_selected_slot)
++  {
++    for (int i = 0; i < NUM_SLOTS; ++i)
++    {
++      Anim& a = m_slot_anims[i];
++      const float p = std::clamp(static_cast<float>(now - a.start) / 0.2f, 0.0f, 1.0f);
++      const float value = m_anim_slot < 0 ? (i == m_selected_slot ? 1.0f : 0.0f) :
++                                            a.from + (a.to - a.from) * Spring(p);
++      a = {i, value, i == m_selected_slot ? 1.0f : 0.0f, m_anim_slot < 0 ? now - 1.0 : now};
++    }
++    m_anim_slot = m_selected_slot;
++  }
++  for (int i = 0; i < NUM_SLOTS; ++i)
++  {
++    const Anim& a = m_slot_anims[i];
++    const float p = std::clamp(static_cast<float>(now - a.start) / 0.2f, 0.0f, 1.0f);
++    const float v = a.from + (a.to - a.from) * Spring(p);
++    const float vc = std::clamp(v, 0.0f, 1.0f);
++    const float x = 39.0f + 8.0f * v;
++    const float y = 291.0f + static_cast<float>(i) * 82.0f;
++    const SlotContents& slot = m_slots[i];
++    const Entry* entry = FindEntry(slot.path);
++    const bool filled = !slot.name.empty() || !slot.path.empty();
++
++    if (vc > 0.0f)
++      SoftShadow(pt, x, y, x + 286, y + 72, 16, 18, 0, 0, 0, Hex(0xffc446, 0.45f * vc));
++    dl->AddRectFilled(pt.P(x, y), pt.P(x + 286, y + 72),
++                      pt.C(Mix(Hex(0x24163f), Hex(0x4a2d7a), vc)), pt.S(16));
++    dl->AddRect(pt.P(x + 1, y + 1), pt.P(x + 285, y + 71),
++                pt.C(Mix(Hex(0x4b3078), Hex(0xffd36b), vc)), pt.S(15), 0, pt.S(2));
++
++    // Disc with the figure.
++    const float dcx = x + 40.0f, dcy = y + 36.0f;
++    if (filled)
++    {
++      const RGBA color = entry ? CategoryColor(entry->category, entry->color) : Hex(0x6b4fb0);
++      FillTile(pt, &pts, dcx - 26, dcy - 26, dcx + 26, dcy + 26, 26, color, Hex(0x20133c), true);
++    }
++    else
++    {
++      dl->AddCircleFilled(pt.P(dcx, dcy), pt.S(26), pt.C(Hex(0x2a1a4f)), 0);
++    }
++    AbstractTexture* tex = entry ? GetTexture(entry->image_path, loads_left) : nullptr;
++    if (tex)
++    {
++      const float tw = static_cast<float>(tex->GetWidth());
++      const float th = static_cast<float>(tex->GetHeight());
++      const float sc = 42.24f / std::max(tw, th);
++      const float w = tw * sc, h = th * sc;
++      dl->AddImage(*tex, pt.P(dcx - w * 0.5f, dcy - h * 0.5f), pt.P(dcx + w * 0.5f, dcy + h * 0.5f),
++                   ImVec2(0, 0), ImVec2(1, 1), pt.C(Hex(0xffffff)));
++    }
++    else
++    {
++      const std::string ini = filled ? Initials(slot.name) : "\xE2\x80\x94";
++      const float w = TextWidth(title_font, 17, ini);
++      DrawOutlinedText(dl, title_font, pt.S(17), pt.P(dcx - w * 0.5f, 0).x, pt.P(0, dcy - 10).y,
++                       pt.S(20), pt.C(Hex(0xffffff)), pt.C(Hex(0x1d0f33)), pt.S(1.5f), ini);
++    }
++    dl->AddCircle(pt.P(dcx, dcy), pt.S(25), pt.C(Hex(0xffe29a)), 0, pt.S(2));
++
++    // Label and name.
++    const std::string label = i == ITEM_SLOT ? fmt::format("SLOT {} \xC2\xB7 ITEMS", i + 1) :
++                                               fmt::format("SLOT {}", i + 1);
++    DrawTextAt(dl, bold_font, pt.S(12), pt.P(x + 78, 0).x, pt.P(0, y + 16.9f).y, pt.S(16.37f),
++               pt.C(Mix(Hex(0xb9a6de), Hex(0xffd36b), vc)), label, pt.S(1.0f));
++    const std::string name =
++        Ellipsize(title_font, 19, filled ? (entry ? entry->name : slot.name) : "Empty", 194);
++    DrawTextAt(dl, title_font, pt.S(19), pt.P(x + 78, 0).x, pt.P(0, y + 33.3f).y, pt.S(21.85f),
++               pt.C(filled ? Hex(0xffffff) : Hex(0x9d8cc0)), name);
++  }
++
++  // ---- Figure grid ----
++  struct RowPos
++  {
++    float y;
++    float header_y;  // < 0 when the row doesn't start a section
++  };
++  std::vector<RowPos> row_pos(m_rows.size());
++  float content_h = GRID_PAD_T;
++  for (size_t r = 0; r < m_rows.size(); ++r)
++  {
++    if (m_rows[r].first_in_section)
++    {
++      if (r > 0)
++        content_h += SECTION_GAP;
++      row_pos[r].header_y = content_h + 6.0f;
++      content_h += SECTION_HEAD;
++    }
++    else
++    {
++      row_pos[r].header_y = -1.0f;
++      content_h += CARD_GAP;
++    }
++    row_pos[r].y = content_h;
++    content_h += CARD_H;
++  }
++  content_h += SECTION_GAP + GRID_PAD_B;
++  const float view_h = GRID_Y1 - GRID_Y0;
++  const float max_scroll = std::max(0.0f, content_h - view_h);
++
++  if (m_scroll_to_cursor && m_cursor_row >= 0 && m_cursor_row < static_cast<int>(m_rows.size()))
++  {
++    const float top = row_pos[m_cursor_row].y;
++    const float bottom = top + CARD_H;
++    float target = m_scroll_target;
++    if (m_snap_scroll)
++      target = m_scroll;
++    if (top - 46.0f < target)
++      target = top - 46.0f;
++    else if (bottom + 16.0f > target + view_h)
++      target = bottom + 16.0f - view_h;
++    m_scroll_target = std::clamp(target, 0.0f, max_scroll);
++    if (m_snap_scroll)
++      m_scroll = m_scroll_target;
++    m_scroll_to_cursor = false;
++    m_snap_scroll = false;
++  }
++  m_scroll_target = std::clamp(m_scroll_target, 0.0f, max_scroll);
++  m_scroll += (m_scroll_target - m_scroll) * (1.0f - std::exp(-dt * 14.0f));
++  if (std::abs(m_scroll_target - m_scroll) < 0.05f)
++    m_scroll = m_scroll_target;
++
++  // Card selection animation (lift + grow with a springy overshoot).
++  const int cell = m_cursor_row * COLUMNS + m_cursor_col;
++  if (m_anim_generation != m_layout_generation)
++  {
++    m_anim_generation = m_layout_generation;
++    m_card_anims.clear();
++    m_anim_cell = -1;
++  }
++  const auto card_value = [&](int id) {
++    for (const Anim& a : m_card_anims)
++    {
++      if (a.id == id)
++      {
++        const float p = std::clamp(static_cast<float>(now - a.start) / 0.18f, 0.0f, 1.0f);
++        return a.from + (a.to - a.from) * Spring(p);
++      }
++    }
++    return id == m_anim_cell ? 1.0f : 0.0f;
++  };
++  if (cell != m_anim_cell)
++  {
++    const float old_value = card_value(m_anim_cell);
++    const float new_value = card_value(cell);
++    std::erase_if(m_card_anims, [&](const Anim& a) { return a.id == m_anim_cell || a.id == cell; });
++    if (m_anim_cell >= 0)
++      m_card_anims.push_back({m_anim_cell, old_value, 0.0f, now});
++    m_card_anims.push_back({cell, new_value, 1.0f, now});
++    m_anim_cell = cell;
++    m_select_time = now;
++  }
++  std::erase_if(m_card_anims, [&](const Anim& a) { return now - a.start > 0.25 && a.id != cell; });
++
++  const auto content_y = [&](float y) { return GRID_Y0 + y - m_scroll; };
++  dl->PushClipRect(pt.P(GRID_X0, GRID_Y0), pt.P(GRID_X1, GRID_Y1), true);
++
++  for (size_t r = 0; r < m_rows.size(); ++r)
++  {
++    if (row_pos[r].header_y < 0.0f)
++      continue;
++    const float hy = content_y(row_pos[r].header_y);
++    if (hy + 28.0f < GRID_Y0 || hy > GRID_Y1)
++      continue;
++    const Section& section = m_sections[m_rows[r].section];
++    const RGBA color = section.recent ? Hex(0xffd36b) : CategoryColor(section.category, 0xFFFFFFFF);
++    const char* glyph = section.recent ? GLYPH_CLOCK : CategoryGlyph(section.category);
++    SoftGlowCircle(pt, CONTENT_X0 + 14, hy + 14, 14, 12, WithAlpha(color, 0.9f));
++    dl->AddCircleFilled(pt.P(CONTENT_X0 + 14, hy + 14), pt.S(14), pt.C(color), 0);
++    StrokeGlyph(pt, glyph, CONTENT_X0 + 5.5f, hy + 5.5f, 17, 2.2f, pt.C(Hex(0x1a0f2e)));
++    const float tx = CONTENT_X0 + 38.0f;
++    DrawTextAt(dl, title_font, pt.S(20), pt.P(tx, 0).x, pt.P(0, hy + 2.57f).y, pt.S(22.86f),
++               pt.C(color), section.title, pt.S(0.5f));
++    const float line_x0 = tx + TextWidth(title_font, 20, section.title, 0.5f) + 10.0f;
++    const float line_x1 = CONTENT_X0 + CONTENT_W;
++    if (line_x1 > line_x0)
++    {
++      dl->AddRectFilledMultiColor(pt.P(line_x0, hy + 13), pt.P(line_x1, hy + 15), pt.C(color),
++                                  pt.C(color, 0.0f), pt.C(color, 0.0f), pt.C(color));
++    }
++  }
++
++  struct CardDraw
++  {
++    int row, col;
++    float value;
++  };
++  std::vector<CardDraw> cards;
++  for (int r = 0; r < static_cast<int>(m_rows.size()); ++r)
++  {
++    const float y = content_y(row_pos[r].y);
++    if (y + CARD_H + 30.0f < GRID_Y0 || y - 30.0f > GRID_Y1)
++      continue;
++    for (int c = 0; c < static_cast<int>(m_rows[r].entries.size()); ++c)
++      cards.push_back({r, c, card_value(r * COLUMNS + c)});
++  }
++  std::ranges::stable_sort(cards, [](const CardDraw& a, const CardDraw& b) { return a.value < b.value; });
++
++  for (const CardDraw& cd : cards)
++  {
++    const Entry& entry = m_entries[m_rows[cd.row].entries[cd.col]];
++    const bool selected = cd.row == m_cursor_row && cd.col == m_cursor_col;
++    const float x = CONTENT_X0 + static_cast<float>(cd.col) * (CARD_W + CARD_GAP);
++    const float y = content_y(row_pos[cd.row].y);
++    const float v = cd.value;
++    const float vc = std::clamp(v, 0.0f, 1.0f);
++    const Painter cp = pt.Sub(x, y, CARD_W, CARD_H, 1.0f + 0.06f * v, -6.0f * v);
++    const RGBA color = CategoryColor(entry.category, entry.color);
++
++    // Card body.
++    if (vc < 1.0f)
++      dl->AddRectFilled(cp.P(0, 6), cp.P(CARD_W, CARD_H + 6), cp.C(Hex(0x120a24), 1.0f - vc),
++                        cp.S(16));
++    if (vc > 0.0f)
++    {
++      SoftShadow(cp, 0, 0, CARD_W, CARD_H, 16, 24, 0, 0, 14, Hex(0x000000, 0.55f * vc));
++      SoftShadow(cp, 0, 0, CARD_W, CARD_H, 16, 26, 6, 0, 0, Hex(0xffc446, 0.55f * vc));
++      dl->AddRectFilled(cp.P(-2, -2), cp.P(CARD_W + 2, CARD_H + 2), cp.C(Hex(0xffd36b), vc),
++                        cp.S(18));
++    }
++    dl->AddRectFilled(cp.P(0, 0), cp.P(CARD_W, CARD_H), cp.C(Hex(0x20133c)), cp.S(16));
++    dl->AddRect(cp.P(1, 1), cp.P(CARD_W - 1, CARD_H - 1), cp.C(Mix(Hex(0x4b3078), Hex(0xffd36b), vc)),
++                cp.S(15), 0, cp.S(2));
++
++    // Portrait tile (bobs gently while selected).
++    float bob = 0.0f;
++    if (selected)
++    {
++      const float ph = std::fmod(static_cast<float>(now - m_select_time), 1.6f) / 1.6f;
++      bob = -4.0f * EaseInOut(ph < 0.5f ? ph * 2.0f : 2.0f - ph * 2.0f);
++    }
++    const float tx0 = 8.0f, ty0 = 8.0f + bob, tx1 = tx0 + TILE, ty1 = ty0 + TILE;
++    FillTile(cp, &pts, tx0, ty0, tx1, ty1, 11, color, Hex(0x20133c), false);
++    std::vector<ImVec2> tile_poly = pts;  // screen-space outline of the tile, for clipping
++
++    dl->PushClipRect(cp.P(tx0, ty0), cp.P(tx1, ty1), true);
++    StrokeGlyph(cp, CategoryGlyph(entry.category), tx0 + TILE * 0.4f, ty0 + TILE * 0.4f,
++                TILE * 0.7f, 1.6f, cp.C(Hex(0xffffff), 0.22f));
++
++    if (AbstractTexture* tex = GetTexture(entry.image_path, loads_left))
++    {
++      const float tw = static_cast<float>(tex->GetWidth());
++      const float th = static_cast<float>(tex->GetHeight());
++      const float box = TILE * 0.9f;
++      const float sc = box / std::max(tw, th);
++      const float w = tw * sc, h = th * sc;
++      const float ix = tx0 + TILE * 0.05f + (box - w) * 0.5f;
++      const float iy = ty0 + TILE * 0.05f + (box - h) * 0.5f;
++      for (const ImVec2 o : {ImVec2(0, 6), ImVec2(-2, 6), ImVec2(2, 6), ImVec2(0, 4), ImVec2(0, 8)})
++      {
++        dl->AddImage(*tex, cp.P(ix + o.x, iy + o.y), cp.P(ix + w + o.x, iy + h + o.y), ImVec2(0, 0),
++                     ImVec2(1, 1), cp.C(Hex(0x0a0418, 0.15f)));
++      }
++      dl->AddImage(*tex, cp.P(ix, iy), cp.P(ix + w, iy + h), ImVec2(0, 0), ImVec2(1, 1),
++                   cp.C(Hex(0xffffff)));
++    }
++    else
++    {
++      const std::string ini = Initials(entry.name);
++      const float w = TextWidth(title_font, 44, ini);
++      const float lx = cp.P(tx0 + (TILE - w) * 0.5f, 0).x;
++      const float lt = cp.P(0, ty0 + TILE * 0.5f - 25.0f).y;
++      DrawOutlinedText(dl, title_font, cp.S(44), lx, lt + cp.S(4), cp.S(50), cp.C(Hex(0x1d0f33)),
++                       cp.C(Hex(0x1d0f33)), cp.S(2.5f), ini);
++      DrawOutlinedText(dl, title_font, cp.S(44), lx, lt, cp.S(50), cp.C(Hex(0xffffff)),
++                       cp.C(Hex(0x1d0f33)), cp.S(2.5f), ini);
++    }
++
++    // Shine sweeping across the selected portrait.
++    if (selected)
++    {
++      const float ph = std::fmod(static_cast<float>(now - m_select_time), 2.2f) / 2.2f;
++      if (ph < 0.55f)
++      {
++        const float shift = (-1.3f + 2.6f * EaseInOut(ph / 0.55f)) * TILE;
++        const ImVec2 dir(0.9063f, 0.4226f);
++        const ImVec2 perp(-0.4226f, 0.9063f);
++        const ImVec2 mid = cp.P(tx0 + TILE * 0.5f + shift, ty0 + TILE * 0.5f);
++        const float half = cp.S(0.1994f * TILE);
++        const float len = cp.S(TILE * 2.0f);
++        for (const float side : {-1.0f, 1.0f})
++        {
++          std::vector<ImVec2> band = {mid + perp * len, mid + dir * (half * side) + perp * len,
++                                      mid + dir * (half * side) - perp * len, mid - perp * len};
++          band = ClipConvex(std::move(band), tile_poly);
++          if (band.size() < 3)
++            continue;
++          ImVec2 centroid(0, 0);
++          for (const ImVec2& p : band)
++            centroid = centroid + p;
++          centroid = centroid * (1.0f / static_cast<float>(band.size()));
++          FillShaded(dl, band, centroid, [&](ImVec2 p) {
++            const float d = std::abs(Dot(p - mid, dir)) / half;
++            return cp.C(Hex(0xffffff), 0.4f * std::max(0.0f, 1.0f - d));
++          });
++        }
++      }
++    }
++
++    // Tag: which slot it's in, otherwise NEW for figures without a file yet.
++    std::string tag;
++    bool tag_slot = false;
++    for (int s = 0; s < NUM_SLOTS && tag.empty(); ++s)
++    {
++      if (!m_slots[s].path.empty() && m_slots[s].path == entry.path)
++      {
++        tag = fmt::format("SLOT {}", s + 1);
++        tag_slot = true;
++      }
++    }
++    if (tag.empty() && entry.is_new)
++      tag = "NEW";
++    if (!tag.empty())
++    {
++      const float w = TextWidth(bold_font, 11, tag, 0.5f) + 14.0f;
++      const float x1 = tx1 - 6.0f, y0 = ty0 + 6.0f;
++      dl->AddRectFilled(cp.P(x1 - w, y0 + 2), cp.P(x1, y0 + 21), cp.C(Hex(0x000000, 0.35f)), cp.S(8));
++      dl->AddRectFilled(cp.P(x1 - w, y0), cp.P(x1, y0 + 19),
++                        cp.C(tag_slot ? Hex(0xffd36b) : Hex(0x1c1233)), cp.S(8));
++      DrawTextAt(dl, bold_font, cp.S(11), cp.P(x1 - w + 7, 0).x, cp.P(0, y0 + 2).y, cp.S(15.0f),
++                 cp.C(tag_slot ? Hex(0x3a2400) : Hex(0xd9c9f5)), tag, cp.S(0.5f));
++    }
++    dl->PopClipRect();
++
++    // Name.
++    const std::string name = Ellipsize(title_font, 15, entry.name, TILE - 4.0f);
++    const float nw = TextWidth(title_font, 15, name);
++    DrawTextAt(dl, title_font, cp.S(15), cp.P(CARD_W * 0.5f - nw * 0.5f, 0).x,
++               cp.P(0, 8 + TILE + 7).y, cp.S(16.5f), cp.C(Hex(0xffffff)), name);
++  }
++
++  if (m_rows.empty())
++  {
++    const char* text = m_selected_slot == ITEM_SLOT ? "No items found." : "No Skylanders found.";
++    const float w = TextWidth(title_font, 22, text);
++    DrawTextAt(dl, title_font, pt.S(22), pt.P((GRID_X0 + GRID_X1) * 0.5f - w * 0.5f, 0).x,
++               pt.P(0, GRID_Y0 + 40).y, pt.S(26), pt.C(Hex(0xb9a6de)), text);
++  }
++  dl->PopClipRect();
++
++  // Scrollbar.
++  if (max_scroll > 0.0f)
++  {
++    const float thumb_h = std::max(30.0f, view_h * view_h / content_h);
++    const float thumb_y = GRID_Y0 + (view_h - thumb_h) * (m_scroll / max_scroll);
++    dl->AddRectFilled(pt.P(GRID_X1 - 8, thumb_y), pt.P(GRID_X1, thumb_y + thumb_h),
++                      pt.C(Hex(0x5b3a8c)), pt.S(4));
++  }
++
++  // ---- Footer: controls ----
++  {
++    constexpr float cy = 602.0f;
++    float x = 37.0f;
++    const ImU32 text_col = pt.C(Hex(0xd9c9f5));
++    const auto label = [&](const char* s) {
++      DrawTextAt(dl, body_font, pt.S(14), pt.P(x, 0).x, pt.P(0, cy - 9.55f).y, pt.S(19.1f), text_col,
++                 s);
++      x += TextWidth(body_font, 14, s);
++    };
++    const auto keycap = [&](const char* s) {
++      const float w = TextWidth(body_font, 12, s) + 16.0f;
++      dl->AddRectFilled(pt.P(x, cy - 11.2f), pt.P(x + w, cy + 11.2f), pt.C(Hex(0x3d2768)), pt.S(6));
++      dl->AddRect(pt.P(x + 0.5f, cy - 10.7f), pt.P(x + w - 0.5f, cy + 10.7f), pt.C(Hex(0x8a6cc8)),
++                  pt.S(5.5f), 0, pt.S(1));
++      DrawTextAt(dl, body_font, pt.S(12), pt.P(x + 8, 0).x, pt.P(0, cy - 8.2f).y, pt.S(16.4f),
++                 text_col, s);
++      x += w;
++    };
++    const auto button_icon = [&](u32 hex, int shape) {
++      const ImVec2 c = pt.P(x + 10, cy);
++      const ImU32 col = pt.C(Hex(hex));
++      dl->AddCircleFilled(c, pt.S(9), pt.C(Hex(0x3d2768)), 0);
++      dl->AddCircle(c, pt.S(9), col, 0, pt.S(1.5f));
++      if (shape == 0)
++      {
++        dl->AddLine(pt.P(x + 6.5f, cy - 3.5f), pt.P(x + 13.5f, cy + 3.5f), col, pt.S(2));
++        dl->AddLine(pt.P(x + 13.5f, cy - 3.5f), pt.P(x + 6.5f, cy + 3.5f), col, pt.S(2));
++      }
++      else if (shape == 1)
++      {
++        dl->AddTriangle(pt.P(x + 10, cy - 4.5f), pt.P(x + 14.5f, cy + 3.5f), pt.P(x + 5.5f, cy + 3.5f),
++                        col, pt.S(1.8f));
++      }
++      else
++      {
++        dl->AddCircle(c, pt.S(4.2f), col, 0, pt.S(1.8f));
++      }
++      x += 20.0f;
++    };
++
++    keycap("L1");
++    x += 7;
++    keycap("R1");
++    x += 7;
++    label("Slot");
++    x += 20;
++    button_icon(0x8fb4ff, 0);
++    x += 7;
++    label("Place");
++    x += 20;
++    button_icon(0x5fe0b0, 1);
++    x += 7;
++    label("Remove");
++    x += 20;
++    button_icon(0xff8d9a, 2);
++    x += 7;
++    label("Close");
++  }
++
++  // ---- Title ribbon (drawn last, it overlaps the panel's top edge) ----
++  {
++    static constexpr std::string_view title = "Portal of Power";
++    const float tw = TextWidth(title_font, 34, title, 1.0f);
++    const float w = tw + 92.0f + 6.0f;
++    const float x0 = PANEL_W * 0.5f - w * 0.5f, x1 = x0 + w;
++    constexpr float y0 = -27.0f, y1 = 35.0f;
++    SoftShadow(pt, x0, y0, x1, y1, 18, 24, 0, 0, 10, Hex(0x000000, 0.5f));
++    dl->AddRectFilled(pt.P(x0, y0 + 6), pt.P(x1, y1 + 6), pt.C(Hex(0x7a4708)), pt.S(18));
++    RoundRectPoints(&pts, pt.P(x0, y0), pt.P(x1, y1), pt.S(18));
++    const float sy0 = pt.P(0, y0).y, sy1 = pt.P(0, y1).y;
++    const Stop stops[] = {{0.0f, Hex(0xffd977)}, {0.55f, Hex(0xe9a62c)}, {1.0f, Hex(0xc47a12)}};
++    FillShaded(dl, pts, pt.P((x0 + x1) * 0.5f, (y0 + y1) * 0.5f),
++               [&](ImVec2 p) { return pt.C(Eval(stops, (p.y - sy0) / (sy1 - sy0))); });
++    dl->AddRect(pt.P(x0 + 1.5f, y0 + 1.5f), pt.P(x1 - 1.5f, y1 - 1.5f), pt.C(Hex(0xfff0b8)),
++                pt.S(16.5f), 0, pt.S(3));
++    const float text_x = pt.P(x0 + 3 + 46, 0).x;
++    DrawTextAt(dl, title_font, pt.S(34), text_x, pt.P(0, y0 + 13 + 2).y, pt.S(34),
++               pt.C(Hex(0xffeeb0)), title, pt.S(1.0f));
++    DrawTextAt(dl, title_font, pt.S(34), text_x, pt.P(0, y0 + 13).y, pt.S(34), pt.C(Hex(0x4a2600)),
++               title, pt.S(1.0f));
++  }
++}
++
++void SkylanderQuickMenu::DrawToast(double now, int* loads_left)
++{
++  ImDrawList* const dl = ImGui::GetForegroundDrawList();
++  const ImVec2 display = ImGui::GetIO().DisplaySize;
++  const float u0 = std::min(display.x / REF_W, display.y / REF_H);
++  const ImVec2 ref0((display.x - REF_W * u0) * 0.5f, (display.y - REF_H * u0) * 0.5f);
++  std::vector<ImVec2> pts;
++  const FontRef title_font{m_fonts.title, m_fonts.title ? K_TITLE : 1.0f};
++
++  const float t = static_cast<float>(now - m_toast.start);
++  const float e = CubicBezier(0.2f, 1.6f, 0.4f, 1.0f, t / 0.4f);
++  const float fade = std::clamp((static_cast<float>(TOAST_TIME) - t) / 0.25f, 0.0f, 1.0f);
++  const float scale = 0.9f + 0.1f * e;
++  const float dy = 24.0f * (1.0f - e);
++
++  const float text_w = TextWidth(title_font, 21, m_toast.text);
++  const float w = text_w + 98.0f;
++  constexpr float h = 72.0f;
++
++  Painter pt;
++  pt.dl = dl;
++  pt.u = u0 * scale;
++  pt.alpha = std::clamp(e, 0.0f, 1.0f) * fade;
++  pt.origin = ImVec2(ref0.x + 640.0f * u0 - w * 0.5f * pt.u,
++                     ref0.y + (552.0f + 36.0f + dy) * u0 - h * 0.5f * pt.u);
++
++  SoftShadow(pt, 0, 0, w, h, 36, 24, 0, 0, 10, Hex(0x000000, 0.5f));
++  SoftShadow(pt, 0, 0, w, h, 36, 30, 0, 0, 0, Hex(0xffc85a, 0.45f));
++  dl->AddRectFilled(pt.P(0, 0), pt.P(w, h), pt.C(Hex(0x2f1d58)), pt.S(36));
++  dl->AddRect(pt.P(1, 1), pt.P(w - 1, h - 1), pt.C(Hex(0xffe29a)), pt.S(35), 0, pt.S(2));
++
++  const RGBA color = CategoryColor(m_toast.category, m_toast.color);
++  FillTile(pt, &pts, 16, 14, 60, 58, 22, color, Hex(0x2f1d58), true);
++  if (AbstractTexture* tex = GetTexture(m_toast.image_path, loads_left))
++  {
++    const float tw = static_cast<float>(tex->GetWidth());
++    const float th = static_cast<float>(tex->GetHeight());
++    const float sc = 39.6f / std::max(tw, th);
++    const float iw = tw * sc, ih = th * sc;
++    dl->AddImage(*tex, pt.P(38 - iw * 0.5f, 36 - ih * 0.5f), pt.P(38 + iw * 0.5f, 36 + ih * 0.5f),
++                 ImVec2(0, 0), ImVec2(1, 1), pt.C(Hex(0xffffff)));
++  }
++  else
++  {
++    const std::string ini = Initials(m_toast.name);
++    const float iw = TextWidth(title_font, 17, ini);
++    DrawOutlinedText(dl, title_font, pt.S(17), pt.P(38 - iw * 0.5f, 0).x, pt.P(0, 26).y, pt.S(20),
++                     pt.C(Hex(0xffffff)), pt.C(Hex(0x1d0f33)), pt.S(1.5f), ini);
++  }
++  DrawTextAt(dl, title_font, pt.S(21), pt.P(72, 0).x, pt.P(0, 24).y, pt.S(24.0f),
++             pt.C(Hex(0xfff3cf)), m_toast.text);
 +}
 +}  // namespace VideoCommon
 diff --git a/Source/Core/VideoCommon/SkylanderQuickMenu.h b/Source/Core/VideoCommon/SkylanderQuickMenu.h
 new file mode 100644
-index 0000000..4db6ca4
+index 0000000..e4fabcb
 --- /dev/null
 +++ b/Source/Core/VideoCommon/SkylanderQuickMenu.h
-@@ -0,0 +1,135 @@
+@@ -0,0 +1,195 @@
 +// Copyright 2026 Dolphin Emulator Project
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
@@ -1836,6 +3483,8 @@ index 0000000..4db6ca4
 +#include "Common/CommonTypes.h"
 +
 +class AbstractTexture;
++struct ImFont;
++struct ImGuiContext;
 +
 +namespace VideoCommon
 +{
@@ -1904,6 +3553,9 @@ index 0000000..4db6ca4
 +  // UI thread
 +  void SetEntries(std::vector<Entry> entries);
 +  void SetSlotContents(int slot, std::string name, std::string path);
++  // Pop-up shown over the game after the portal really changed.
++  void ShowPlacedToast(int slot, const std::string& path, bool created, bool from_series1);
++  void ShowRemovedToast(const std::string& path);
 +
 +  // Hotkey thread
 +  void MoveCursor(int dx, int dy);
@@ -1930,13 +3582,51 @@ index 0000000..4db6ca4
 +    std::vector<int> entries;  // indices into m_entries
 +  };
 +
++  struct Section
++  {
++    std::string title;
++    Category category = Category::Other;
++    bool recent = false;
++  };
++
++  struct Toast
++  {
++    std::string text;
++    std::string name;
++    std::string image_path;
++    Category category = Category::Other;
++    u32 color = 0xFFFFFFFF;
++    double start = -1.0;
++  };
++
++  struct Anim
++  {
++    int id = -1;
++    float from = 0.0f;
++    float to = 0.0f;
++    double start = 0.0;
++  };
++
++  struct Fonts
++  {
++    ImFont* title = nullptr;  // Lilita One
++    ImFont* body = nullptr;   // Nunito ExtraBold
++    ImFont* bold = nullptr;   // Nunito Black
++  };
++
 +  SkylanderQuickMenu();
 +  ~SkylanderQuickMenu();
 +
 +  void RebuildLayout(bool keep_cursor_entry);
 +  void PlaceCursorOnPath(const std::string& path);
 +  int CursorEntry() const;
++  const Entry* FindEntry(const std::string& path) const;
++  void SetToast(std::string text, const std::string& path);
 +  AbstractTexture* GetTexture(const std::string& path, int* loads_left);
++  void LoadFonts();
++
++  void DrawMenu(double now, float dt, int* loads_left);
++  void DrawToast(double now, int* loads_left);
 +
 +  mutable std::mutex m_mutex;
 +  std::atomic<bool> m_open{false};
@@ -1944,14 +3634,31 @@ index 0000000..4db6ca4
 +  std::array<SlotContents, NUM_SLOTS> m_slots;
 +  int m_selected_slot = 0;
 +
-+  std::vector<std::string> m_section_titles;
++  std::vector<Section> m_sections;
 +  std::vector<Row> m_rows;
 +  int m_cursor_row = 0;
 +  int m_cursor_col = 0;
 +  bool m_scroll_to_cursor = false;
++  bool m_snap_scroll = false;
 +  bool m_place_cursor_pending = false;
++  u64 m_layout_generation = 0;
++  bool m_silent_close = false;
 +
-+  // Video thread only. A null texture marks an image that failed to load.
-+  std::map<std::string, std::unique_ptr<AbstractTexture>> m_textures;
++  double m_open_time = 0.0;
++  Toast m_toast;
++
++  // Video thread only.
++  std::map<std::string, std::unique_ptr<AbstractTexture>> m_textures;  // null = failed to load
++  ImGuiContext* m_font_context = nullptr;
++  Fonts m_fonts;
++  double m_last_frame = 0.0;
++  float m_scroll = 0.0f;
++  float m_scroll_target = 0.0f;
++  u64 m_anim_generation = ~u64{0};
++  int m_anim_cell = -1;
++  double m_select_time = 0.0;
++  std::vector<Anim> m_card_anims;
++  int m_anim_slot = -1;
++  std::array<Anim, NUM_SLOTS> m_slot_anims{};
 +};
 +}  // namespace VideoCommon
