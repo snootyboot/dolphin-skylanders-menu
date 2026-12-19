@@ -1,3 +1,21 @@
+diff --git a/Externals/SDL/CMakeLists.txt b/Externals/SDL/CMakeLists.txt
+index 6bdd630..8929770 100644
+--- a/Externals/SDL/CMakeLists.txt
++++ b/Externals/SDL/CMakeLists.txt
+@@ -7,7 +7,12 @@ set(SDL_DISABLE_INSTALL_DOCS ON)
+ set(SDL_INSTALL_TESTS OFF)
+ set(SDL_UNIX_CONSOLE_BUILD ON)
+ 
+-set(SDL_AUDIO OFF)
++if(WIN32)
++  set(SDL_AUDIO OFF)
++else()
++  # The Skylanders menu plays its sounds through SDL audio on Linux.
++  set(SDL_AUDIO ON)
++endif()
+ set(SDL_VIDEO OFF)
+ set(SDL_GPU OFF)
+ set(SDL_RENDER OFF)
 diff --git a/Source/Core/Core/Core.cpp b/Source/Core/Core/Core.cpp
 index fc614fd..e205ac0 100644
 --- a/Source/Core/Core/Core.cpp
