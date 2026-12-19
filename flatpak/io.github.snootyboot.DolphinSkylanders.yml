@@ -29,6 +29,8 @@ modules:
   - name: libevdev
     buildsystem: meson
     config-opts:
+      # keep it in /app/lib so pkg-config and the loader find it (this SDK's meson defaults to lib64)
+      - --libdir=lib
       - -Dtests=disabled
       - -Ddocumentation=disabled
     sources:
